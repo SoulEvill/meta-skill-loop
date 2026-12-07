@@ -1614,6 +1614,33 @@ copy_of() { # installed-name physical-dir
   return 0
 }
 
+# Folders that hold a skill of the same installed name as a tracked one and are neither
+# its own folder, nor a link or copy of it, nor tracked under another name.
+other_installs() { # key
+  local tracked p phys own
+  tracked="$(managed_folders)"
+  own="$(abspath "$(meta_path "$1")" 2>/dev/null || true)"
+  install_paths "$(skill_name "$1")" | while IFS="$TAB" read -r p phys; do
+    if [ -z "$p" ] || [ "$phys" = "$own" ] || [ "$(location "$p")" != "$phys" ]; then continue; fi
+    [ -z "$(tracked_as "$phys" "$tracked")" ] || continue
+    printf '%s\n' "$phys"
+  done
+}
+
+# In a project that has its own install of a skill also installed for the user, the
+# name alone doesn't say which one is meant. One line per place it is loaded from here
+# (the user's skill folders, this project): "key-or-dash TAB folder".
+same_name_here() { # name
+  local tracked p phys k
+  tracked="$(managed_folders)"
+  install_paths "$1" | while IFS="$TAB" read -r p phys; do
+    if [ -z "$p" ] || [ "$(location "$p")" != "$phys" ]; then continue; fi   # links are not installs of their own
+    [ -z "$(plugin_of "$phys")" ] || continue
+    k="$(tracked_as "$phys" "$tracked")"
+    printf '%s\t%s\t%s\n' "$(scope_of "$phys")" "${k:--}" "$phys"
+  done | awk -F '\t' '!seen[$1]++ { print $2 "\t" $3 }'
+}
+
 # Copies of a tracked skill that msl has no record of yet: "path TAB physical-dir".
 stray_copies() { # key
   local tracked p phys
@@ -1642,7 +1669,10 @@ list_installed() {
     else
       key="$(copy_of "$name" "$path")"
       if [ -n "$key" ]; then mark="copy"; name="$name (of $key: msl link $key)"
-      else mark="new"; new=$((new + 1)); fi
+      else
+        mark="new"; new=$((new + 1))
+        ! is_managed "$name" || name="$name (name taken: msl add <its folder> --as <name>)"
+      fi
     fi
     rows="$rows$(printf '%-8s %-28s %s' "$mark" "$name" "$(tilde "$path")")
 "
@@ -1699,7 +1729,8 @@ cmd_add() {
     if [ -n "$dir" ] && [ "$(abspath "$(meta_path "$key")" || true)" != "$dir" ]; then
       die "'$key' is already tracked, from $(tilde "$(meta_path "$key")"). To track this one too, give it its own name here: msl add $(tilde "$dir") --as <name>"
     fi
-    die "'$key' is already tracked (msl status $key)"
+    notes="$(other_installs "$key" | while IFS= read -r p; do [ -z "$p" ] || printf ' Another skill of that name is installed in %s: to track it too, msl add %s --as <name>.' "$(tilde "$p")" "$(tilde "$p")"; done)"
+    die "'$key' is already tracked (msl status $key).$notes"
   fi
 
   # Its one real folder: the path given, else the one in ~/.agents/skills (which Cursor
@@ -1734,11 +1765,15 @@ EOF
     if [ "$phys" = "$real" ]; then
       links="$links$p$NL"
       notes="$notes  also loaded from $(tilde "$p") (a link to it)$NL"
-    elif [ "$(dir_hash "$phys")" = "$(dir_hash "$real")" ] && [ "$(scope_of "$p")" = "$(scope_of "$primary")" ] && [ -z "$(tracked_as "$phys" "$tracked")" ]; then
+    elif [ -n "$(tracked_as "$phys" "$tracked")" ]; then
+      # Another install of that name, tracked under its own name already: say so once.
+      first="$(tracked_as "$phys" "$tracked")"
+      case "$notes" in *"tracked separately, as '$first'"*) ;; *) notes="${notes}note: the skill of the same name in $(tilde "$phys") is tracked separately, as '$first'.$NL" ;; esac
+    elif [ "$(dir_hash "$phys")" = "$(dir_hash "$real")" ] && [ "$(scope_of "$p")" = "$(scope_of "$primary")" ]; then
       links="$links$p$NL"
       notes="${notes}note: $(tilde "$p") is a separate copy of it. So that one edit reaches every tool, link it to the folder above (the copy is set aside, not deleted): msl link $key$NL"
     elif [ "$(dir_hash "$phys")" = "$(dir_hash "$real")" ]; then
-      notes="${notes}note: $(tilde "$p") holds the same skill, installed on its own (another project, a plugin, or tracked separately); it is left alone.$NL"
+      notes="${notes}note: $(tilde "$p") holds the same skill, installed on its own (in a project, or by a plugin); it is left alone.$NL      To track that one too, under its own name: msl add $(tilde "$p") --as <name>$NL"
     else
       notes="${notes}note: $(tilde "$p") is a different skill with the same name; it is not tracked and will not be touched.$NL"
       notes="${notes}      To track that one too, under its own name: msl add $(tilde "$p") --as <name>$NL"
@@ -2023,6 +2058,18 @@ feedback_add() {
   fi
   body="$(cat)"
   [ -n "$(printf '%s' "$body" | tr -d '[:space:]')" ] || die "feedback body is empty (pass it on stdin)"
+  # Two installs of one name loaded here (the user's and this project's): the name
+  # alone would pick one silently. The folder says which.
+  if [ ! -f "$name/SKILL.md" ] && { ! is_managed "$name" || [ "$(skill_name "$name")" = "$name" ]; }; then
+    f="$(same_name_here "$name")"
+    if [ "$(printf '%s\n' "$f" | grep -c . || true)" -gt 1 ]; then
+      k="$(printf '%s\n' "$f" | while IFS="$TAB" read -r val src; do
+        if [ "$val" = - ]; then printf '\n  %s (not tracked yet): msl feedback add %s …' "$(tilde "$src")" "$(tilde "$src")"
+        else printf '\n  %s (tracked as %s): msl feedback add %s …' "$(tilde "$src")" "$val" "$(tilde "$src")"; fi
+      done)"
+      die "more than one skill named '$name' is loaded here. Say which one the feedback is about by its folder (the one the skill was loaded from):$k"
+    fi
+  fi
   # Logging is the way in: a skill that isn't tracked yet is added first (never
   # modified). Only once the entry itself is known to be good, so a mistyped command
   # leaves nothing behind.

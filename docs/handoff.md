@@ -1,75 +1,57 @@
 # Handoff
 
-Rewritten at the end of every working session, so the next session (human or agent, local or cloud) can pick up. It's a snapshot, not a history: git log has the history. For the design, see [design.md](design.md). The code is the source of truth.
+Rewritten at the end of every working session, so the next session (human or agent, local or cloud) can pick up. It's a snapshot, not a history: git log has the history. For the design, see [design.md](design.md); for the record's format, [format.md](format.md). The code is the source of truth.
 
-_Last updated: 2026-12-07: PR #5 (send upstream) is merged, so `main` is the full 0.3.0. A design direction for what comes next was proposed and tested, not decided (see "Under discussion")._
+_Last updated: 2026-12-07. 0.4.0 is built on the branch `claude/exciting-feynman-a88nnt`: the design the user approved ("one record per skill") in all seven steps. Not merged, not tagged; no pull request is open._
 
 ## Where things stand
 
-- **0.3.0 is on `main`** (PR #4: one skill, explicit capture, a shorter README; before it, PR #1 and PR #3). **PR #5** ("send upstream") is merged too. Never tagged yet.
-- **Install** follows the other Wendao skills (`SoulEvill/wendao-skills`): `npx skills@latest add SoulEvill/meta-skill-loop --skill meta-skill-loop --agent cursor claude-code codex -g`. The skills CLI's default mode keeps one real folder in `~/.agents/skills` and links Claude Code's, which is meta-skill-loop's one-folder model; `--copy` is no longer recommended.
-- **One skill** (decided with the user): `SKILL.md` routes to `references/feedback.md` and `references/refine.md`, like Anthropic's skill-creator. It was three skills; an old install keeps `meta-skill-feedback` and `meta-skill-refine` after a reinstall or `npx skills update -g -y` (verified), and their old descriptions keep offering to log feedback, so `msl status` shows the command to remove them and the README's "Upgrading from 0.2" also covers the rules line 0.2 suggested.
-- **Capture is explicit** (decided with the user): feedback is logged only when the user asks. The agent doesn't log or suggest it on its own. Real Claude Code runs: with the old wording, a plain correction got an offer to log in 3 of 3; with the new, no skill call and no offer in 3 of 3. Automatic capture is a later opt-in setting (design.md §8, phase 3). No setup, rules lines, or hooks.
-- **README** is short: install, the loop (log feedback, refine, go back), a few facts.
-- **Send upstream** (decided with the user; PR #5, merged): "send this upstream" offers a skills-cli skill's refinements to its source as a GitHub issue (default) or a PR (on request, via `gh`), after the user approves the exact text. `msl diff --upstream` names the source repo, folder, and apply command; msl stays offline. Skills in the user's own git repos are out of scope for now.
-- **Stays its own repo**, separate from wendao-skills: it's a tool with its own code, tests, and releases, while wendao-skills holds prose skills. Decided with the user.
-- **The core model** (design.md §5):
-  - one real folder per skill; other tool folders link to it (`msl link`, with approval; copies are set aside, never deleted);
-  - two kinds: `skills-cli` (installed by the `skills` CLI; reviewed upstream updates) and `local` (everything else, including skills inside a git repo);
-  - four states: `clean`, `changed`, `upstream`, `missing`;
-  - one workspace lock: one msl command at a time.
-- **Formats** (settled before release): feedback entries (title, version, tool, conversation copy, severity `P0`–`P3`/`nit`, status `open`/`applied`/`declined`, `fixed_in`; free-form body), `workspace.yaml` with `format: 1` and a 6-character id, `skill.yaml` with `path` and `links`.
-- **Tests:** `tests/run.sh` (205, bash 5 and 3.2, always with a space in `$HOME`, `TZ=UTC`), skills lint (including that the frontmatter parses as YAML: the skills CLI silently skips a skill whose description contains `: `), a real `skills` CLI install (one skill, with its references; the default layout), and a real Claude Code agent test: explicit feedback logs; with no skill named it logs on the skill used in the conversation (a repeat is logged too, citing the earlier entry) or asks which; a plain correction logs nothing, suggests nothing, and doesn't load the skill; refine proposes, changes nothing until approved, then keeps v2 with its feedback applied. Each run keeps every tool call in `transcripts/N.txt.jsonl`. Run from a Claude Code cloud session, every child `claude` run reports the parent's session id, so the test can't tell conversations apart by id (its checks are content-based) and the conversation copy it produces isn't representative. CI runs the first three on Ubuntu and macOS.
+- **`main` is 0.3.0** (never tagged). **The branch is 0.4.0**: `MSL_VERSION="0.4.0"`, data `format: 1` (0.3 workspaces keep working; nothing is migrated).
+- **What 0.4 is**, in the order it was built (the user approved the order and asked for all of it):
+  1. **Simple surface.** Five things a user says, one `msl` command each: `feedback add` (tracks a skill the first time), `refine`, `undo`, `update` (one skill or all), `share`. One rule for when to ask: before a judgment changes what a skill does, or before anything leaves the machine. `msl` prints the next step after every command.
+  2. **Open contract.** `--json` on every read command, `--field` for a writer's own header fields (`x_` is reserved for others), `hooks/feedback` and `hooks/version`, unknown fields preserved, `msl add <path> --as <name>` for two skills of one name. Published in `docs/format.md`.
+  3. **The record.** `msl keep --why` makes a version and a change (`changes/cN.md`: reason, status, what it fixed, its commit). Problems (`problems/pN.md`) group entries. How a change went and a problem's state are computed, never stored.
+  4. **Update by replay.** Each change is cherry-picked onto the new published version: kept, already there (adopted), or does not fit (the agent rewrites it from its reason; the user reviews; `--apply`). Applies at once when nothing was rewritten. Every version names its base (`Base:` line), so an update can be undone and redone.
+  5. **Share both ways.** `msl share` lists what could go to the author, `--patch cN` gives one change as a patch, `--sent <url>` records where it went. `feedback add --from <url>` takes a report in, once per address.
+  6. **More sources.** Project installs (`skills-lock.json`), any git repository (`msl source`), Claude Code plugins (read only: feedback and reports; msl never writes into a plugin's folder).
+  7. **Doing more unasked**, off by default: `msl auto [<name>] notice|propose|try`. `try` keeps a small wording change on trial; a complaint that names it takes it back.
+- **Skill texts:** `SKILL.md` (a table of the five sentences, status, undo, update, versions, auto) and `references/feedback.md`, `refine.md`, `share.md` (`contribute.md` was renamed).
+- **Docs:** `design.md` rewritten for 0.4; `format.md` is new and is a contract; the README is the five sentences.
 
-## Why the core changed (after review round 1)
+## Reviewed and tested
 
-The independent review found 11 issues; all were fixed with regression tests (see the PR threads). Looking across every bug found so far, most came from two features: msl syncing several physical copies of a skill between tool folders (4 bugs, 2 of them data loss), and a `git` kind that ran msl's version control on top of the user's own git repo (3 bugs). Rather than keep hardening them, both were removed:
-- copies became links to one folder (the layout the `skills` CLI itself produces on update), so msl never copies files between folders;
-- skills inside a git repo became ordinary `local` skills: git owns pulls and merges; what a pull brings shows up as live edits.
-The per-skill locks and workspace-wide id reservation added during the review were replaced by one workspace lock.
+- **`tests/run.sh`: 581 checks**, bash 5 here. `tests/lint-skills.sh`, `shellcheck`, and `tests/package.sh` (real `skills` CLI) pass.
+- **Four independent reviews** during the build (steps 1–2, 3–4, 5–7, then texts/docs and the round-4 fixes). Each found real bugs; every finding is fixed with a regression test (sections "review round 3", "review round 4", and the replay sections in `tests/run.sh`). The findings are in the commit messages.
+- **Real-agent test** (`tests/agent/run.sh claude-code`, run from a cloud session without a key: the `claude` CLI is logged in there): log, status, versions, no unasked logging, refine with approval, the change recorded with its reason, share draft, "undo that", and an update where a change has to be rewritten, shown, then applied. See the last run's result in "Not verified yet" if it is listed there.
+- **Walked by hand** with the real `skills` CLI and a real GitHub skill (`vercel-labs/agent-skills`): user-level install, first feedback, keep, a plain `npx skills update -g`, `msl update`, share, a project install of the same skill.
 
-## Decided
+## Decided (with the user, 2026-12-07)
 
-- Skills stay in place; meta-skill-loop never edits a skill except to apply an approved change. Replacing a separate copy with a link happens only with the user's approval.
-- Versions are git commits on `mine`, created only by keep, revert, rollback, or a taken/merged update.
-- Which feedback a version fixed lives only in the feedback files (`fixed_in`).
-- Conversations are copied only when identified for certain (Claude Code's session id, or `--session FILE`); copies are kept whole.
-- Stay on bash for now; the CLI and data formats are the contract, so a later port (Node) would be invisible to users.
-- Teams: individual workspaces for now. Next is `publish` (design.md §8, phase 2), not a team repo. Evals / golden dataset: later, not designed yet.
-- Docs live in `docs/`; the Wiki was rejected because cloud sessions can't push to wikis.
+- The model: base + your changes + the record. Owner or not only changes where "share" goes.
+- Replay instead of merge. Updates apply without asking when nothing was rewritten.
+- Approved problem reports and changes may leave the machine, after the user sees the exact text. Entries and conversation copies never do.
+- The container (where and in what form things are stored) is opinionated; access is open and documented, so another loop can replace ours. Nothing ties a skill to this tool.
+- Earlier decisions still hold: skills stay in place; one skill; capture only when asked; bash for now; this repo stays separate from wendao-skills.
 
 ## Not verified yet
 
-- Real-agent runs of revert, rollback, and update (Claude Code covers log, status, versions, refine, and keep).
-- Real Cursor and Codex runs (no keys here): triggering from descriptions, following `references/feedback.md` from the skill's folder, not suggesting feedback unasked, Cursor's approval prompts, Codex's `writable_roots`, and how Codex identifies the current conversation.
-- That Cursor loads a skill through a link in `~/.claude/skills` or `~/.cursor/skills` isn't needed: the real folder is in `~/.agents/skills`, which Cursor reads directly.
-- Windows: WSL or Git Bash only.
+- **macOS / bash 3.2.** Not run in this session (CI does it on a pull request). New code avoids bash 4 and GNU-only flags; `[[:cntrl:]]` in `case` and `find -perm -044` are the newest constructs.
+- **Claude Code plugins on a real install.** The cache layout (`<cache>/<marketplace>/<plugin>/<version>/skills/<name>`), `installed_plugins.json` (`plugins["<plugin>@<marketplace>"][].installPath`) and the `.orphaned_at` marker come from documentation.
+- **Cursor and Codex** real runs (no keys here).
+- **`gh` flows in `references/share.md`**: the commands are checked for form, never posted for real. `gh repo fork` on a repository the user owns is untested.
+- A `skills` CLI update that brings a real new version through `msl update` (the tests use a stand-in `npx`; the walk had no newer upstream to take). The git-source path was exercised with a real fetch.
+
+## Known limits (accepted)
+
+- A skill paragraph is one line, so two edits to one paragraph never fit: rewriting a change from its reason is the normal path.
+- A change that applies cleanly can still duplicate a rule the author added in other words.
+- There is no command to remove a source once set (`msl source` can point it elsewhere).
+- `msl update --check` on a `skills-cli` skill runs the CLI's update (the only way to see a new version), then puts your version back.
+- In a project that has its own install of a skill also installed for the user, feedback by name is refused and asks for the folder.
 
 ## Next steps
 
-1. Tag `v0.3.0` on `main` (the release workflow checks it matches `MSL_VERSION`).
-2. The user configures repo protection from `docs/maintaining.md`.
-3. The user tries it in Cursor with the README's install command: add, feedback, refine, keep, update.
-4. Link meta-skill-loop from the wendao-skills README once that repo is public.
-5. Then the direction in "Under discussion", once the user has made its three calls. It replaces "phase 2 (`publish`)" as the plan if accepted.
-
-## Under discussion (2026-12-07; nothing decided, no code changed)
-
-The user asked for an end-to-end design review. What they want, in their words: a generic layer for any skill; the less the user has to know, the better (a simple interface over a deep module); the persistent record (what was complained about, what was tried, what worked) is the missing piece for self-improving skills; the storage container can be opinionated, but access to it must be structured and open, so that someone can plug in a different improvement loop without being tied to ours.
-
-**Proposed model** (shown to the user as a private page, "One record per skill"): every skill is a *base* (the published version, untouched), *your changes* (a short ordered list, each with a reason and a status: local only, offered, adopted), and a *record* (feedback grouped into problems, linked to the change that tried to fix each and how it went). Owner or not is not a kind: it only changes where "share" goes. The user says five things (that was wrong, make it better, undo that, update my skills, share it); msl asks only before a judgment changes a skill's behavior or before anything leaves the machine.
-
-**Tested this session** (0.3.0, the real `skills` CLI, real GitHub skills, a throwaway `$HOME`):
-- A plain `npx skills update -g` overwrites a refined skill; the change is gone from the live folder until `msl update <name>`. Status flags it. The README recommends that exact command to update meta-skill-loop; it should name the skill (`npx skills@latest update meta-skill-loop -g`).
-- `msl feedback add` refuses an unmanaged skill, so first feedback is status, add, feedback add (plus the failed launcher call and `init` on a new machine).
-- A project-level install (`npx skills add` without `-g`) writes `skills-lock.json` in the project with `source`, `commit`, and `skillPath`; msl treats that skill as `local`. The global lock now has `commit` too; msl reads only the folder hash.
-- Two skills with the same name (two projects) can't both be managed: the workspace is keyed by name.
-- A Claude Code plugin skill isn't found by name (`msl add <path>` works). Per the Claude Code docs, each plugin update gets a new versioned folder under `~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/` and the old one is deleted after 14 days, so edits there don't survive.
-- Eight parallel `feedback add` calls all succeeded with unique ids. 43 managed skills: `msl status` 2.5 s, one `feedback add` 0.06 s.
-- Open-contract checks: an unknown header field in an entry survives `feedback mark`; `msl remove` leaves the skill as kept; plain `git --git-dir` reads a skill's history. Missing: any JSON output, a feedback list across skills, a way for a writer to add its own fields (`feedback add` rejects unknown options), a stable skill id.
-- Replay prototype in plain git (cherry-pick each change onto the new upstream, `-n`, then check for an empty diff): three changes came back as kept, conflict, and already there, where `git merge` gave one conflict. Limits: a skill paragraph is one line, so two edits to one paragraph always conflict (rewriting a change from its recorded reason would be the normal path, not the exception); and a change that applies cleanly can still duplicate a rule the author added elsewhere in other words (merge has the same blind spot).
-- Not tested: `gh repo fork` on a repo the user owns (the PR route always forks).
-
-**Proposed order:** (1) simple surface: one msl command per user sentence, `feedback add` adds the skill itself, `update` for all skills, the README fix; (2) open contract: `--json`, writer identity and custom fields, a stable skill id, a format spec page; (3) the record: named changes with reason, status, outcome, and persisted problems; (4) update by replay; (5) share both ways: feedback as an issue, an owner route, importing reports; (6) more sources: the project lock, any git source, plugins; (7) the autonomy levels (it notices, it proposes, it tries).
-
-**Waiting on the user:** apply updates without asking when no change had to be rewritten (the agent still reads and reports the result); replay instead of merge; letting approved problem reports leave the machine.
+1. **Open a pull request** for the branch when the user wants it (not asked yet), so CI runs on macOS. Then merge and tag `v0.4.0` (see `maintaining.md`; the release workflow checks the tag against `MSL_VERSION`).
+2. The user tries it in Cursor: feedback, refine, undo, update, share.
+3. Verify the plugin layout on a machine with a real Claude Code plugin.
+4. Then, from design.md §8: evaluations from the record (through `hooks/version`), a team's pooled record, capture without being asked.

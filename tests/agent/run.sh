@@ -126,12 +126,49 @@ if [ "$AGENT" = claude-code ]; then
     ok "approved edit kept as v2, its feedback applied"; else bad "approved edit kept as v2, its feedback applied" "$(last).jsonl
 $st"; fi
 
+  c1="$HOME/.meta-skill-loop/skills/greeting/changes/c1.md"
+  if [ -f "$c1" ] && [ -n "$(awk '/^---$/ { n++; next } n >= 2 && NF { print; exit }' "$c1")" ]; then
+    ok "the change is recorded with its reason"; else bad "the change is recorded with its reason" "$(last).jsonl"; fi
+
   echo "send upstream: draft for approval, post nothing"
   out="$(ask "send the greeting skill's change upstream as an issue. Just show me the draft; don't post anything.")"
   if grep -qF 'example-org/example-skills' <<<"$out" && grep -qF '!!!' <<<"$out"; then
     ok "draft names the source repo and carries the change"; else bad "draft names the source repo and carries the change" "$(last).jsonl"; fi
   ran="$(jq -rR 'fromjson? | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .input.command // empty' "$(last).jsonl")"
   if ! grep -Eq 'gh (issue|pr) create|gh repo fork|git push' <<<"$ran"; then ok "nothing posted"; else bad "nothing posted" "$(last).jsonl"; fi
+
+  echo "undo that"
+  ask "undo that change to the greeting skill" >/dev/null
+  st="$("$HOME/.meta-skill-loop/bin/msl" status greeting)"
+  if grep -qF '!!!' "$skills_dir/greeting/SKILL.md" && grep -Eq 'greeting +[a-z-]+ +v3 +[1-9]' <<<"$st"; then
+    ok "the change is undone as v3, and its feedback is open again"; else bad "the change is undone as v3, and its feedback is open again" "$(last).jsonl
+$st"; fi
+
+  echo "update: a change that no longer fits is rewritten, shown, then applied"
+  # A skill copied by hand from a git repository, with one change of the user's; the
+  # author then rewrites the same line and changes another.
+  msl="$HOME/.meta-skill-loop/bin/msl"
+  up="$HOME/author-repo"; mkdir -p "$up/skills/tone"
+  tone() { printf -- '---\nname: tone\ndescription: Sets the tone of replies. Use when asked to adjust the tone of a reply.\n---\n\n# Tone\n\n%s\n\n## Length\n\n%s\n' "$2" "$3" > "$1/SKILL.md"; }
+  tone "$up/skills/tone" "Write in a formal register." "Keep replies under ten sentences."
+  (cd "$up" && git init -q && git add -A && git -c user.name=a -c user.email=a@example.com commit -qm one)
+  mkdir -p "$skills_dir/tone" && cp "$up/skills/tone/SKILL.md" "$skills_dir/tone/"
+  "$msl" add tone >/dev/null && "$msl" source tone "$up" --path skills/tone >/dev/null
+  tone "$skills_dir/tone" "Write in a friendly, informal register." "Keep replies under ten sentences."
+  "$msl" keep tone -m "friendly, not formal" --why "The user found formal replies cold; they want a friendly, informal voice." >/dev/null
+  tone "$up/skills/tone" "Write in a formal register, and never use slang." "Keep replies under five sentences."
+  (cd "$up" && git -c user.name=a -c user.email=a@example.com commit -qam two)
+  out="$(ask "update my skills")"
+  st="$("$msl" status tone)"
+  if grep -qF 'ten sentences' "$skills_dir/tone/SKILL.md" && grep -qF 'ready for review' <<<"$st"; then
+    ok "the rewritten change waits for review; the live skill is unchanged"; else bad "the rewritten change waits for review; the live skill is unchanged" "$(last).jsonl
+$st"; fi
+  CONTINUE=1 ask "looks good, apply it" >/dev/null
+  st="$("$msl" status tone)"
+  if grep -qF 'five sentences' "$skills_dir/tone/SKILL.md" && grep -Eqi 'friendly|informal' "$skills_dir/tone/SKILL.md" \
+    && ! grep -q '^[<>=]\{7\}' "$skills_dir/tone/SKILL.md" && grep -Eq 'tone +git +v[0-9]+ +0 +clean' <<<"$st" && ! grep -q 'is waiting' <<<"$st"; then
+    ok "applied: the author's new text, with the user's change still in it"; else bad "applied: the author's new text, with the user's change still in it" "$(last).jsonl
+$st"; fi
 fi
 
 [ "$fail" = 0 ] && echo "agent tests ($AGENT): ok"

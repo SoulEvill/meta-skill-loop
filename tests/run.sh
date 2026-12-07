@@ -1243,6 +1243,22 @@ lacks "and no link is offered" "$out" "msl link"
 check "the project's folder is still a folder" test ! -L "$pj/.agents/skills/twoscope"
 lacks "status does not call it a copy" "$(cd "$pj" && msl status twoscope)" "separate copy"
 
+# The same name installed for the user and in this project: feedback by name alone would pick one silently.
+out="$(cd "$pj" && echo x | msl feedback add twoscope -t "Which one" 2>&1 || true)"
+has "feedback by a name loaded twice here asks which" "$out" "more than one skill named 'twoscope' is loaded here"
+has "naming each by its folder" "$out" "/projs/.agents/skills/twoscope (not tracked yet): msl feedback add "
+check "and logs nothing" test -z "$(ls "$HOME/.meta-skill-loop/skills/twoscope/feedback" 2>/dev/null)"
+has "the folder says which: the user's" "$(cd "$pj" && echo x | msl feedback add "$HOME/.agents/skills/twoscope" -t "The user's one")" "logged for twoscope"
+has "outside the project the name is enough" "$(echo x | msl feedback add twoscope -t "From elsewhere")" "logged for twoscope"
+has "a name that is taken says how to track the other one" "$(cd "$pj" && msl add twoscope 2>&1 || true)" "to track it too, msl add ~/projs/.agents/skills/twoscope --as <name>"
+has "the list says so too" "$(cd "$pj" && msl add)" "name taken: msl add <its folder> --as <name>"
+out="$(cd "$pj" && msl add "$pj/.agents/skills/twoscope" --as twoscope-proj)"
+has "the project's one is tracked under its own name" "$out" "added twoscope-proj (local) as v1"
+has "and the user's is named as tracked, not as unknown" "$out" "is tracked separately, as 'twoscope'"
+lacks "not as a skill that is not tracked" "$out" "it is not tracked"
+has "the folder says which: the project's" "$(cd "$pj" && echo x | msl feedback add "$pj/.agents/skills/twoscope" -t "The project's one")" "logged for twoscope-proj"
+has "its own name works as well" "$(cd "$pj" && echo x | msl feedback add twoscope-proj -t "By its name here")" "logged for twoscope-proj"
+
 # A second msl source: fetch first, record after; your version keeps its base.
 r4="$HOME/r4repo"; mkdir -p "$r4/skills/top" && git -C "$r4" init -q
 r4body() { printf -- '---\nname: top\ndescription: test skill top\n---\n\n# top\n\n%s\n\n## Steps\n\nStep one.\n\n## Output\n\nPlain.\n%s' "$2" "${3:-}" > "$1/SKILL.md"; }
