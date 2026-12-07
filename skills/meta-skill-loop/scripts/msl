@@ -813,6 +813,9 @@ new_change() { # name title version commit why [status]
   printf '%s\n' "$id"
 }
 
+# The first line of a record's text: for a change, why it was made.
+first_line() { awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; next } !fm && !got && NF { line = $0; got = 1 } END { if (got) print line }' "$1"; }
+
 change_of_version() { # name vN -> the change that version introduced, if any
   local f
   while IFS= read -r f; do
@@ -902,6 +905,7 @@ EOF
       else if (status == "folded") print id "\tfolded\tcarried on as part of a later change since " ended
       else if (bad) print id "\tregressed\t" bad " open complaint(s) since"
       else if (status == "trial") print id "\ttrial\ton trial, no complaint so far"
+      else if (status == "offered") print id "\theld\tno complaint since; offered to the author"
       else print id "\theld\tno complaint since"
     }'
 }
@@ -931,6 +935,151 @@ EOF
       else s = "empty"
       print p "\t" s "\t" o[p] + 0 "\t" a[p] + 0 "\t" d[p] + 0
     }'
+}
+
+# ------------------------------------------------------------------ share ---
+# What could go back to where a skill came from, and a record of what did. msl
+# itself sends nothing and needs no network: it says what there is to send (changes
+# as patches, feedback as reports), the agent sends it once the user has agreed,
+# and --sent writes down where it went. A change you offered that the author takes
+# is then dropped by the next update on its own (see update by replay).
+
+share_line() { # name: the line a report ends with, so its author can find such reports
+  printf '<!-- meta-skill-loop report · skill %s · upstream %s -->\n' "$(skill_name "$1")" "$(base_rev)"
+}
+
+cmd_share() { # name [--json] | name --patch cN | name --sent <url> [--changes ids] [--feedback ids]
+  local name="" mode="show" url="" changes="" entries="" one="" json=0 f id st top out mine="" offered="" open="" files="" spath
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) json=1 ;;
+      --patch) need "$@"; mode="patch"; one="$2"; shift ;;
+      --sent) need "$@"; mode="sent"; url="$(oneline "$2")"; shift ;;
+      --changes) need "$@"; changes="$2"; shift ;;
+      --feedback) need "$@"; entries="$2"; shift ;;
+      -*) die "share: unknown option $1" ;;
+      *) name="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: msl share <name> [--json] | <name> --patch <cN> | <name> --sent <url> [--changes c1,c2] [--feedback fb-…,fb-…]"
+  use_skill "$name"
+  if ! has_upstream; then
+    top="$(git -C "$PRIMARY" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [ -n "$top" ] && [ "$top" != "$HOME" ]; then
+      printf '%s is your own skill, in the git repository %s%s.\n' "$name" "$(tilde "$top")" "$(u="$(git -C "$top" config --get remote.origin.url 2>/dev/null || true)"; [ -z "$u" ] || printf ' (%s)' "$u")"
+      printf 'Sharing it is a commit and a push there; msl never commits in your repositories.\n'
+    else
+      printf '%s is your own skill, with no source on record, so there is nowhere to send it from here.\n' "$name"
+      printf 'To publish it, put its folder (%s) in a git repository others can install from.\n' "$(tilde "$PRIMARY")"
+    fi
+    printf 'A report someone sends you about it is logged like any feedback, once: msl feedback add %s --from <its url> -t "<title>" < body\n' "$name"
+    return 0
+  fi
+  spath="$(meta_get "$name" source_path)"
+
+  case "$mode" in
+    patch)
+      require_change "$name" "$one"
+      f="$(change_file "$name" "$one")"
+      is_active "$(field "$f" status)" || die "$one is not part of $name's current version (it is $(field "$f" status))"
+      printf '# %s: %s\n' "$one" "$(field "$f" title)"
+      printf '# why: %s\n' "$(first_line "$f")"
+      printf '# source: %s, folder %s (apply there with: git apply%s)\n' "$(meta_get "$name" source_url)" "${spath:-.}" "${spath:+ --directory=$spath}"
+      g diff --binary "$(field "$f" commit)^" "$(field "$f" commit)"
+      return 0 ;;
+    sent)
+      case "$url" in ''|-*) die "--sent takes the address of what was sent (the pull request or issue)" ;; esac
+      if [ -z "$changes" ] && [ -z "$entries" ]; then die "say what was sent there: --changes c1,c2 and/or --feedback fb-…,fb-…"; fi
+      check_ids "$entries" "$name"
+      for id in $(printf '%s' "$changes" | tr ',' ' '); do
+        require_change "$name" "$id"
+        st="$(field "$(change_file "$name" "$id")" status)"
+        case "$st" in local|offered) ;; *) die "$id can't be offered: it is $st" ;; esac
+      done
+      for id in $(printf '%s' "$changes" | tr ',' ' '); do
+        f="$(change_file "$name" "$id")"
+        set_field "$f" status offered
+        set_field "$f" url "$url"
+        printf '%s offered: %s\n' "$id" "$url"
+      done
+      for id in $(printf '%s' "$entries" | tr ',' ' '); do
+        set_field "$(feedback_file "$id")" reported "$url"
+        printf '%s reported: %s\n' "$id" "$url"
+      done
+      [ -z "$changes" ] || printf 'When the author takes a change, the next msl update drops your copy of it on its own.\n'
+      return 0 ;;
+  esac
+
+  # What there is to send: changes not offered yet, open feedback not reported yet.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    case "$(field "$f" status)" in
+      local|trial) mine="$mine$f$NL" ;;
+      offered) offered="$offered$f$NL" ;;
+    esac
+  done <<EOF
+$(record_files "$name" changes)
+EOF
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ "$(field "$f" status)" = open ] && [ -z "$(field "$f" reported)" ] && [ -z "$(field "$f" from)" ]; then open="$open$f$NL"; fi
+  done <<EOF
+$(feedback_files "$name")
+EOF
+  if [ "$json" = 1 ]; then
+    json_head
+    printf '"skill":"%s","version":"%s","base":"%s","behind":%s,"report_line":"%s",' "$name" "$(current_version)" "$(base_rev)" \
+      "$(if upstream_taken; then echo false; else echo true; fi)" "$(share_line "$name")"
+    printf '%s\t%s\n' "$(meta_get "$name" source_url)" "$spath" | tsv_json source_url source_path | sed 's/^\[{//; s/}\]$/,/'
+    printf '"changes":['
+    files="$mine$offered"
+    [ -z "$files" ] || printf '%s' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    printf '],"feedback":['
+    [ -z "$open" ] || printf '%s' "$open" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    printf ']}\n'
+    return 0
+  fi
+  printf '%s %s, built on upstream %s\n' "$name" "$(current_version)" "$(base_rev)"
+  printf 'source: %s%s\n' "$(meta_get "$name" source_url)" "${spath:+, folder $spath}"
+  upstream_taken || printf 'note: a newer upstream (%s) is recorded and not in your version yet. Update first (msl update %s), so what you send fits the current text.\n' "$(latest_upstream_rev)" "$name"
+  out="$(change_outcomes "$name")"
+  if [ -n "$mine" ]; then
+    printf '\nYour changes, not offered to the author yet:\n'
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      id="$(field "$f" id)"
+      printf '  %-4s %s (%s)\n' "$id" "$(field "$f" title)" "$(printf '%s\n' "$out" | awk -F '\t' -v id="$id" '$1 == id { print $3 }')"
+      printf '       why: %s\n' "$(w="$(first_line "$f")"; printf '%s' "${w:-no reason recorded}")"
+    done <<EOF
+$mine
+EOF
+  fi
+  if [ -n "$offered" ]; then
+    printf '\nAlready offered (dropped by an update once the author takes them):\n'
+    while IFS= read -r f; do
+      [ -z "$f" ] || printf '  %-4s %s  %s\n' "$(field "$f" id)" "$(field "$f" title)" "$(field "$f" url)"
+    done <<EOF
+$offered
+EOF
+  fi
+  if [ -n "$open" ]; then
+    printf '\nOpen feedback, not reported to the author yet:\n'
+    while IFS= read -r f; do
+      [ -z "$f" ] || printf '  %s  %-3s %s\n' "$(field "$f" id)" "$(field "$f" severity)" "$(field "$f" title)"
+    done <<EOF
+$open
+EOF
+  fi
+  if [ -z "$mine" ] && [ -z "$open" ]; then
+    printf '\nNothing new to share: no change of yours is waiting to be offered, and no open feedback is unreported.\n'
+    return 0
+  fi
+  printf '\nNext\n'
+  [ -z "$mine" ] || printf '  A change as a patch for the source: msl share %s --patch <cN> (all of them at once: msl diff %s --upstream).\n' "$name" "$name"
+  [ -z "$open" ] || printf '  A report: write it from the entry (msl feedback list %s), without private details, ending with this line so the author can find such reports:\n    %s\n' "$name" "$(share_line "$name")"
+  printf '  Show the user exactly what would be sent and where. Send it only once they agree.\n'
+  printf '  Then record it: msl share %s --sent <url> [--changes c1,c2] [--feedback fb-…,fb-…]\n' "$name"
 }
 
 # ---------------------------------------------------------------- launcher ---
@@ -1369,7 +1518,7 @@ cmd_feedback() {
 }
 
 feedback_add() {
-  local name="${1:-}" title="" severity="P2" tool="" about="" session="" ver id file body src dest tracked="" extra="" k val base="" problem="" change=""
+  local name="${1:-}" title="" severity="P2" tool="" about="" session="" ver id file body src dest tracked="" extra="" k val base="" problem="" change="" from="" f
   [ -n "$name" ] || die "usage: msl feedback add <name> -t <title> [--severity P0|P1|P2|P3|nit] [--tool T] [--version vN] [--session FILE|none] < body"
   shift
   while [ $# -gt 0 ]; do
@@ -1381,13 +1530,14 @@ feedback_add() {
       --session) need "$@"; session="$2"; shift ;;
       --problem) need "$@"; problem="$2"; shift ;;
       --change) need "$@"; change="$2"; shift ;;
+      --from) need "$@"; from="$(oneline "$2")"; shift ;;
       --field)
         need "$@"
         k="${2%%=*}"; val="${2#*=}"
         case "$2" in *=*) ;; *) die "--field takes key=value" ;; esac
         case "$k" in ''|*[!a-z0-9_]*|[0-9_]*) die "--field key '$k': use lowercase letters, digits and '_', starting with a letter" ;; esac
         case "$k" in
-          id|skill|title|version|at|tool|session|severity|status|fixed_in|base|problem|change|reported|body|sections)
+          id|skill|title|version|at|tool|session|severity|status|fixed_in|base|problem|change|reported|from|body|sections)
             die "--field can't set '$k': msl sets that field itself" ;;
         esac
         # Given twice, the last one counts.
@@ -1420,6 +1570,14 @@ feedback_add() {
   use_skill "$name"
   [ -z "$problem" ] || require_problem "$name" "$problem"
   [ -z "$change" ] || require_change "$name" "$change"
+  # A report that came in from elsewhere (an issue, a message) is logged once.
+  if [ -n "$from" ]; then
+    while IFS= read -r f; do
+      [ -z "$f" ] || [ "$(field "$f" from)" != "$from" ] || die "that report is already logged, as $(field "$f" id) ($(field "$f" status))"
+    done <<EOF
+$(feedback_files "$name")
+EOF
+  fi
 
   if [ -n "$about" ]; then
     require_version "$about" "$name"
@@ -1461,6 +1619,7 @@ feedback_add() {
     [ -z "$base" ] || printf 'base: %s\n' "$base"
     [ -z "$problem" ] || printf 'problem: %s\n' "$problem"
     [ -z "$change" ] || printf 'change: %s\n' "$change"
+    [ -z "$from" ] || printf 'from: %s\n' "$from"
     printf '%s' "$extra"
     printf -- '---\n%s\n' "$body"
   } > "$file"
@@ -2090,7 +2249,7 @@ replay_run() { # name
     if [ "$id" = rest ]; then
       why="edits made before changes were recorded one by one, or outside msl (see them: msl diff $name --upstream)"
     else
-      why="$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; next } !fm && NF { print; exit }' "$(change_file "$name" "$id")")"
+      why="$(first_line "$(change_file "$name" "$id")")"
       why="${why:-no reason was recorded; its title and the feedback it fixed say what it was for} (in full: msl changes $name $id)"
     fi
     printf '\nWhy it exists: %s\n' "$why"
@@ -2418,7 +2577,7 @@ main() {
   local cmd="${1:-help}"
   [ $# -eq 0 ] || shift
   case "$cmd" in
-    init|add|link|remove|status|path|feedback|problem|changes|refine|diff|keep|discard|restore|history|undo|revert|rollback|update|git) ;;
+    init|add|link|remove|status|path|feedback|problem|changes|refine|share|diff|keep|discard|restore|history|undo|revert|rollback|update|git) ;;
     version|--version|help|-h|--help) ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -2443,6 +2602,7 @@ main() {
     refine) cmd_refine "$@" ;;
     changes) cmd_changes "$@" ;;
     problem) cmd_problem "$@" ;;
+    share) cmd_share "$@" ;;
     update) cmd_update "$@" ;;
     git) cmd_git "$@" ;;
     version|--version) echo "$MSL_VERSION" ;;

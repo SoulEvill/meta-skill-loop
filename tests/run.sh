@@ -609,6 +609,55 @@ has "undo takes the update back" "$(msl undo replay)" "now has the content of v7
 check "and the change it gave up is yours again" grep -q '^status: local$' "$HOME/.meta-skill-loop/skills/replay/changes/c2.md"
 has "with its text" "$(cat "$rp/SKILL.md")" "Be short and direct, three lines at most."
 
+echo "share: what to send upstream, and what was sent"
+sh="$HOME/.agents/skills/shr"
+shbody() { printf -- '---\nname: shr\ndescription: test skill shr\n---\n\n# shr\n\n%s\n\n## Steps\n\nStep one.\n\n## Output\n\n%s\n' "$1" "$2" > "$sh/SKILL.md"; }
+mkdir -p "$sh"; shbody "Be brief." "Plain text."
+lock shr h1h1h1h1h1h1
+msl add shr >/dev/null
+shbody "Be brief." "Plain text, no tables."
+msl keep shr -m "no tables" --why "Tables break in my terminal" >/dev/null
+sfb="$(printf '## What happened\nIt asked ten questions.\n' | msl feedback add shr -t "Too many questions" | awk 'NR == 1 { print $1 }')"
+out="$(msl share shr)"
+has "share names the source and the base" "$out" "shr v2, built on upstream h1h1h1h1h1h1"
+has "lists changes not offered yet, with why" "$out" "why: Tables break in my terminal"
+has "lists open feedback not reported yet" "$out" "$sfb  P2  Too many questions"
+has "gives the line a report ends with" "$out" "<!-- meta-skill-loop report · skill shr · upstream h1h1h1h1h1h1 -->"
+has "and says to ask before sending" "$out" "Send it only once they agree."
+check "share --json is valid JSON" json_ok <<<"$(msl share shr --json)"
+has "share --json has the changes and the entries" "$(msl share shr --json)" '"source_url":"https://github.com/acme/skills.git","source_path":"skills/shr","changes":[{"id":"c1"'
+# One change as a patch that applies in the source repository.
+mkdir -p "$HOME/acme2/skills/shr" && git -C "$HOME/acme2" init -q
+( sh="$HOME/acme2/skills/shr"; shbody "Be brief." "Plain text." )
+msl share shr --patch c1 > "$HOME/c1.patch"
+has "a change's patch says what it is for" "$(cat "$HOME/c1.patch")" "# why: Tables break in my terminal"
+check "and applies in the source repository" git -C "$HOME/acme2" apply --directory=skills/shr "$HOME/c1.patch"
+has "as exactly that change" "$(cat "$HOME/acme2/skills/shr/SKILL.md")" "Plain text, no tables."
+rm -rf "$HOME/acme2" "$HOME/c1.patch"
+# Recording what was sent.
+check "sent needs to know what was sent" fails msl share shr --sent https://github.com/acme/skills/pull/7
+out="$(msl share shr --sent https://github.com/acme/skills/pull/7 --changes c1 --feedback "$sfb")"
+has "a sent change is recorded as offered" "$out" "c1 offered: https://github.com/acme/skills/pull/7"
+has "a sent report is recorded on the entry" "$out" "$sfb reported: https://github.com/acme/skills/pull/7"
+check "the entry carries where it was reported" grep -q '^reported: https://github.com/acme/skills/pull/7$' "$HOME/.meta-skill-loop/skills/shr/feedback/$sfb.md"
+out="$(msl share shr)"
+has "share then lists it as offered" "$out" "c1   no tables  https://github.com/acme/skills/pull/7"
+has "and has nothing new" "$out" "Nothing new to share"
+has "the list of changes says it was offered" "$(msl changes shr)" "offered to the author"
+# The author takes it: the next update drops your copy without a question.
+shbody "Be brief and kind." "Plain text, no tables."
+lock shr h2h2h2h2h2h2
+out="$(msl update shr --no-fetch)"
+has "an offered change the author took is dropped by the update" "$out" "dropped c1 (the author's version already has it)"
+check "and recorded as adopted" grep -q '^status: adopted$' "$HOME/.meta-skill-loop/skills/shr/changes/c1.md"
+lacks "your version no longer differs from upstream" "$(msl diff shr --upstream | grep '^[+-][^+-]' || true)" "tables"
+# Reports coming in: logged once.
+out="$(echo "It loops." | msl feedback add shr -t "Loops forever" --from https://github.com/acme/skills/issues/9)"
+has "a report from elsewhere is logged" "$out" "logged for shr"
+has "a second time it is refused" "$(echo "It loops." | msl feedback add shr -t "Loops forever" --from https://github.com/acme/skills/issues/9 2>&1 || true)" "already logged, as fb-"
+lacks "incoming reports are not offered back" "$(msl share shr)" "Loops forever"
+has "your own skill has nowhere to send" "$(msl share grill-me)" "is your own skill"
+
 echo "update by replay: edits from before changes were recorded"
 lg="$HOME/.agents/skills/legacy"
 skill "$lg" legacy "Line one.
