@@ -1,34 +1,55 @@
 # meta-skill-loop: design
 
-Status: release 0.3.0 (phase 1.1) · 2026-09-28. Roadmap phases are named "phase" so they don't clash with skill versions (v1, v2, …) or release numbers (0.3.0).
+Status: release 0.4.0 · 2026-12-07. The record's file and JSON formats are specified in [format.md](format.md); this page explains why they are that way.
 
 ## 1. Problem
 
-People accumulate agent skills: their own, their team's, public ones. Skills misbehave in small ways, such as asking too many questions or burying the important finding under nits. The fix is usually a one-line tweak, but the feedback is given in the moment and then lost. Nothing collects it per skill, keeps the evidence, or turns it into an improvement later. And most people use more than one agent tool.
+People accumulate agent skills: their own, their team's, public ones. A skill is usually 90% right. The other 10% is small: it asks too many questions, or buries the important finding under nits. The fix is a one-line edit, but three things get in the way.
 
-## 2. What meta-skill-loop is (and isn't)
+- **The feedback is lost.** It is given in the moment, in a chat. Nothing collects it per skill or keeps the evidence.
+- **The edit is lost.** Change a skill you installed, and the next update overwrites it. So people don't update, or don't edit.
+- **Nothing remembers what was tried.** Which complaint led to which change, and did it work? Without that, a person repeats old mistakes, and a skill can never improve on its own.
 
-It is a **management layer for the feedback loop around skills**:
+And most people use more than one agent tool.
 
-1. **Add**: enroll skills you already have, wherever they live.
-2. **Capture**: when the user asks ("log feedback on this skill"), write a structured entry with evidence.
-3. **Refine**: later, turn accumulated feedback into the smallest approved edit, with a record of why.
-4. **Version**: every kept change is a version you can compare or roll back; upstream updates are merged with your changes for review instead of overwriting them.
-5. **Status**: see every managed skill, its version, its open feedback, and anything that needs attention.
+## 2. What meta-skill-loop is
 
-It is **not** a skill authoring tool (use Cursor `/create-skill`, Anthropic's `skill-creator`, or an editor), **not** an installer or package manager (use the [`skills` CLI](https://github.com/vercel-labs/skills) or copy folders), and **not** a place to host skills. It holds only its own data.
+A **record for every skill**, and the few operations that keep it true. Every skill, whoever wrote it, is three things:
 
-## 3. How it fits with sharing skills and personal hubs
+```
+  base            the published version, untouched            (your own skill: its first version)
+  your changes    a short ordered list; each has a reason     c1 "ask at most 5 questions"   held
+                  and a status                                c2 "findings before nits"      offered
+  the record      feedback → problems → the change that
+                  tried to fix each → how that went
+```
 
-| Layer | Job | Where it lives |
-|---|---|---|
-| **meta-skill-loop** | feedback, refine, versions, reviewed updates, status; (phase 2) contribute | this public repo + `~/.meta-skill-loop/` per user |
-| **Packs** | share skills: one git repo per *audience* (team, personal, public), not one per skill | their own repos; installed per skill with `npx skills add <repo> --skill <name> -g` |
-| **Hub** (optional) | a personal "menu" skill that lists the skills you care about, grouped your way, and routes to them | a skill in your own pack; can show `msl status` as a health column |
+The user says five things. Each is one `msl` command; the agent adds the judgment.
 
-meta-skill-loop never needs to know what a skill does, which pack it came from, or whether a hub exists. It only knows where a skill lives, where it came from, and what feedback it has.
+| The user says | What happens |
+|---|---|
+| "that was wrong" | A feedback entry is written, with evidence. If the skill is new to meta-skill-loop, it is tracked from then on. |
+| "make it better" | The agent reads the record, proposes the smallest edit, and after approval keeps it as a change with its reason. |
+| "undo that" | The latest change, an earlier one, or an update is taken back. What it had fixed is open again. |
+| "update my skills" | The author's new version comes in, and the user's changes are put back on it one by one. |
+| "share it" | A change or a problem report goes to the skill's author, after the user approves the exact text. |
 
-## 4. Constraints that shaped it (verified 2026-09)
+**One rule for when to ask:** before a judgment changes what a skill does, and before anything leaves the machine. Everything else is mechanical and can be undone, so it is done and reported in a line.
+
+Owning a skill is not a kind. It only changes where "share" goes: a pull request to your own repository instead of an issue on someone else's.
+
+It is **not** a skill authoring tool, an installer, or a place to host skills. It holds only its own data, and a skill never needs it to run.
+
+## 3. Simple outside, open inside
+
+Two audiences, two surfaces.
+
+- **For the user: almost nothing to learn.** No setup, no "add" step, no modes. Five sentences, one status view. `msl` prints the next step after every command, so the agent doesn't have to know the model either.
+- **For other tools: a published contract.** The container is opinionated: where things are stored and in what form ([format.md](format.md)). What is done with it is not. Every read command has `--json`; writes go through a few commands; hooks fire after new feedback and new versions; unknown fields are kept; and `msl remove` leaves the skill exactly as it runs. A different refining loop, an evaluation runner, or a dashboard plugs in without touching `msl`, and nobody is tied to the loop that ships here.
+
+The loop itself (read the record, propose, keep) is three small text files in the skill. It is the part most likely to be replaced, so it holds no state of its own.
+
+## 4. Constraints that shaped it (verified 2026-09 to 2026-12)
 
 | | Cursor | Codex | Claude Code |
 |---|---|---|---|
@@ -38,163 +59,155 @@ meta-skill-loop never needs to know what a skill does, which pack it came from, 
 | Shared frontmatter | `name`, `description` | `name`, `description` | `name`, `description` |
 
 Hence:
-- Skills are **managed in place**, never moved. A skill installed for several tools is one real folder (preferably in `~/.agents/skills`, read by Cursor and Codex); other tool folders link to it, which is the layout the `skills` CLI itself produces on update. meta-skill-loop itself is installed that way too (the skills CLI's default).
+- Skills are **managed in place**, never moved. A skill installed for several tools is one real folder (preferably in `~/.agents/skills`); other tool folders link to it, the layout the `skills` CLI itself produces.
 - Metadata lives outside `SKILL.md`.
-- Nothing depends on hooks or Claude-only features (`!command` injection, `${CLAUDE_SKILL_DIR}`).
-- Everything mechanical is in one bash 3.2 script, and the agent only does judgment.
+- Nothing depends on hooks in the tools or on Claude-only features.
+- Everything mechanical is one bash 3.2 script with no dependencies but git; the agent only does judgment.
 
-## 5. Data model
+## 5. The model
 
-The workspace format is versioned (`format:` in `workspace.yaml`), so a later release can upgrade old data. Rule for every file msl writes: fields it doesn't know are left alone, and a missing field has a default. New features only add fields.
-
-```
-~/.meta-skill-loop/                  local only; holds private work, so never push it publicly
-  workspace.yaml                     format: 1, id: k3x9a2 (random, created once; used in feedback ids), created
-  bin/msl                            a launcher that runs scripts/msl from the installed meta-skill-loop skill
-  sessions/                          copies of the conversations feedback was logged in
-  lock/                              only while an msl command runs (one at a time)
-  skills/<name>/
-    skill.yaml                       name, kind (local|skills-cli), source_url, source_path, added, path, links
-    git/                             the skill's version history (git dir; its working tree is the skill's folder)
-    feedback/fb-k3x9a2-007.md        one file per entry
-    merge/                           only while an upstream merge waits for review (a temporary git worktree)
-  archive/                           data of skills you stopped managing, and copies set aside by msl link
-```
-
-**One git repo per skill, two branches** (the classic "vendor branch" pattern):
+### One git repository per skill
 
 ```
-  upstream:  U1 (abc123) ───────────── U2 (def456)      pristine published versions only (not for local skills)
-               \                         \
-  mine:         v1 ── v2 ── v3 ─────────── v4 (merge)    what the tools load = upstream + your refinements
+~/.meta-skill-loop/skills/<skill>/
+  git/         versions (a git dir whose work tree is the skill's own folder)
+  feedback/    one Markdown file per entry
+  changes/     one per change
+  problems/    one per named problem
 ```
 
-- The git dir sits in the workspace with `core.worktree` pointing at the live folder, so the folder **is** the working tree of `mine`. There's nothing to re-point, tools never see a `.git`, and installers can overwrite files without destroying history.
-- **What msl versions** is defined once (`stage` in `msl`): every file in the folder except dotfiles and dot-folders, whatever the folder's own `.gitignore` says. Every snapshot, version, and merge uses that one definition.
-- Every commit on `mine` is a version and is tagged `v1`, `v2`, …. The subject says what changed; an `Upstream-Rev: <rev>` trailer records which upstream a version is based on.
-- Changes in the live folder that aren't a version yet are "live edits". Each `msl` call that sees them saves them with `git stash`, so nothing unversioned can be lost. `discard` throws them away and `restore` re-applies the latest saved ones.
-- **One folder.** `path` is the skill's one real folder. `links` are its other install locations (in other tools' folders), each of which should be a link to it. `add` records them; `msl link` replaces a separate copy with a link, moving the copy into `archive/copies/`. `status` flags a location that became a separate copy again (say, a reinstall with `--copy`). msl never copies files between folders.
-- **Safety.** One msl command at a time for the whole workspace (a `lock/` folder holding the pid, cleared if that process is gone), so parallel sessions can't interleave and feedback ids stay unique. A pending update is applied only if the version and the folder are unchanged since the merge was prepared. A version is claimed only after git has recorded it. `--fixes` accepts only feedback on the skill being changed.
-
-**Feedback entry.** Header fields are what msl reads and filters on; the body is free-form for people and agents.
-
-```markdown
----
-id: fb-k3x9a2-007             # workspace id + sequence: unique across people
-skill: pr-review
-title: Buries the real bug under style nits
-version: v3                   # the version it was about (v3+edits: live edits being tried)
-at: 2026-09-28T14:02Z
-tool: cursor                  # cursor | codex | claude-code | …
-session: ~/.meta-skill-loop/sessions/5f1c….jsonl   # copy of the conversation, when the tool keeps one
-severity: P2                  # P0 | P1 | P2 | P3 | nit
-status: open                  # open | applied | declined
-fixed_in: v4                  # set by msl when applied; rollback reads it to reopen
----
-## Asked
-## Observed
-## Expected
-## User said
-## Evidence
-## Conversation               (only where no conversation file exists, e.g. Cursor)
-…anything else the user wants recorded
+```
+  upstream:  U1 ─────────────────── U2            published versions only
+               \                      \
+  mine:         v1 ── v2 ── v3 ──────── v4         what the tools load
+                     (c1)  (c2)      (U2 + c1' + c2')
 ```
 
-| Severity | Meaning |
-|---|---|
-| `P0` | harmful: destroyed, overwrote, or leaked something, or ran something it shouldn't have |
-| `P1` | wrong result the user had to catch |
-| `P2` | worked, but badly; cost the user time (default) |
-| `P3` | minor friction |
-| `nit` | wording, format, taste |
+- The git dir sits in the workspace with its work tree pointing at the live folder, so the folder **is** the working tree of `mine`. Tools never see a `.git`, and an installer can overwrite files without destroying history.
+- Every commit on `mine` is a version (`v1`, `v2`, …). Each names the published version it is built on (a `Base:` line), so "what is my base" never depends on the shape of the history. That is what lets an update be undone, and redone, exactly.
+- Edits in the folder that aren't a version yet are *live edits*. Every `msl` call that sees them saves them, so nothing unversioned is lost.
+- One `msl` command at a time for the whole workspace (a lock folder; a dead holder is taken over).
 
-- One file per entry means no append races between concurrent sessions, easy deduplication, and sharing later by copying files. `msl feedback add` is the **single writer**: it assigns ids, stamps the version and time, and validates fields.
-- **Which feedback a version fixed** lives only in the entries (`fixed_in`). History, rollback, and revert read it from there, so linking an entry after the fact (`feedback mark <id> applied --fixed-in v4`) works the same as `keep --fixes`.
-- **Conversations.** Tools delete old conversations (Claude Code after 30 days by default), so msl copies the file into `sessions/` (named by a hash of where it came from plus its file name) and points to the copy. Only a conversation msl can identify for certain is copied: in Claude Code, the file named by `CLAUDE_CODE_SESSION_ID`; anywhere, a file passed with `--session`. Guessing ("the newest conversation file") could attach an unrelated chat, so without an identity the agent writes the relevant exchanges into the entry instead (Cursor keeps chats in its own database; Codex's current-session identity isn't verified yet). A later feedback entry from the same conversation refreshes the same copy.
+### A change is a first-class thing
 
-**Who else writes the folder** (decided at `add`) determines how an upstream update is recognized:
+`msl keep` makes the live edits a version **and** a change record: a title, the reason, the feedback it fixes, and the commit that applies it to the current base. The invariant:
 
-| kind | Other writer | New upstream recognized by |
+> your version = the base + the changes that are still yours (local, trial, offered), in order
+
+Everything else follows from it.
+
+- **Undo one change** reverts its commit; the others stay.
+- **How it went** is computed, never stored: *held* (no complaint since), *regressed* (a later entry names it, or reopens what it fixed), *undone*, *adopted* (the author's version now has it), *folded* (carried inside a later change).
+- **A problem** is a named group of entries. Its state is computed the same way: open, fixed, regressed.
+
+This is the persistent layer: what was complained about, what was tried, what worked. `msl refine` hands all of it to whoever proposes the next change, in one call.
+
+### Update by replay
+
+A merge treats "your version" as one blob, and prose merges badly. Replay uses the changes instead: take the new published version, and apply each change to it in order. Each one ends one of three ways.
+
+| Result | Meaning | Who decides |
 |---|---|---|
-| `skills-cli` | `npx skills update` | the lock-file revision differs from the last one msl saw (msl notes every revision it sees, even one that changed only a dotfile), or the folder holds a known upstream version |
-| `local` | you, a skill creator, `git pull` (for a skill inside a git repo) | never: every change is a live edit to keep or discard |
+| kept | applies as it is | nobody |
+| already there | applies to nothing: the author's version has it | nobody; the change becomes *adopted* |
+| does not fit | the text it edited has changed | the agent rewrites it **from its recorded reason**, and the user reviews the result |
 
-A skill inside a git repo is `local` on purpose: git owns that folder's history, merges and pulls. Running a second version control over the same files (an earlier design) caused most of the bugs found in review.
+When nothing had to be rewritten the update applies at once and is reported in a line. When something was, it waits for the user (`--apply`), and the live skill is untouched until then. Either way `msl undo` takes the whole update back.
 
-**States:**
+A skill paragraph is one line, so two edits to the same paragraph always "don't fit". That is why the reason is stored with the change: rewriting from intent is the normal path, not the exception. One blind spot remains, and a merge has it too: a change that applies cleanly can duplicate a rule the author added elsewhere in other words.
 
-| State | Meaning |
+Edits from before changes were recorded (0.3 workspaces, hand edits kept without a reason) travel as one block and are replayed the same way.
+
+### Where a skill comes from
+
+| kind | Source | How a new version arrives |
+|---|---|---|
+| `skills-cli` | the `skills` CLI: installed for the user, or for one project (`skills-lock.json`) | `msl update` runs `npx skills update` for it |
+| `git` | any git repository, named with `msl source <name> <url> --path <dir>` | `msl update` fetches it (a shallow clone; nothing else is needed) |
+| `plugin` | a Claude Code plugin | the plugin updates itself; msl follows the skill to the newest version folder |
+| `local` | you | never: every edit is yours |
+
+A plugin's folder is replaced on every plugin update and old ones are deleted, so msl keeps feedback and shares reports for plugin skills but won't keep changes inside them. A skill inside your own git repository is `local` on purpose: git owns that folder's history.
+
+Two skills with the same name (say, in two projects) are tracked under different names with `msl add <path> --as <name>`.
+
+### Sharing, both ways
+
+msl itself never uses the network for sharing. `msl share <name>` says what could go back: each change as a patch that applies in the author's repository, and open feedback as problem reports. The agent drafts the issue or pull request, the user approves the exact text, the agent posts it, and `msl share --sent <url>` writes down where it went (a change becomes *offered*).
+
+- If the author takes an offered change, the next update finds it "already there" and drops it: the loop closes without anyone tracking it.
+- Reports end with one fixed comment line, so an author can find them. An author who uses meta-skill-loop pulls them into their own record with `msl feedback add --from <url>` (each address once), and refines from there like any other feedback.
+- Entries, conversation copies and private details never leave: a report is written fresh, in the agent's words, and shown first.
+
+### Doing more unasked
+
+Off by default, set per workspace or per skill with `msl auto`:
+
+| Level | What happens when a skill is worth refining |
 |---|---|
-| `clean` | the live folder is the current version |
-| `changed` | live edits (yours, a creator tool's, a hand edit, a pull), saved automatically |
-| `upstream` | an installer (update or reinstall) replaced your version in the folder; yours is safe on `mine`, and `msl update` takes it from there |
-| `missing` | the folder is gone |
+| `off` | nothing |
+| `notice` | the agent says so |
+| `propose` | the agent drafts the change and shows the diff |
+| `try` | a small wording fix is kept **on trial** and reported at once |
+
+"Worth refining" is computed from the record (a P0 or P1 entry, a problem with two open entries, a fix that didn't hold, three ungrouped entries) and is in the JSON as `ready`. A trial is narrow by construction: text files only, 30 changed lines at most, one per skill at a time, and it is undone automatically by the first complaint that names it. "It works" (`msl confirm`) makes it an ordinary change.
+
+This is the self-refining path, in three steps the user opts into. What msl contributes is the evidence and the safety rails; the judgment stays replaceable (§3).
 
 ## 6. Flows
 
-- **Add.** Find every install location with that name. The one real folder is the path given, else the one in `~/.agents/skills`, else the first found. Links to it and identical separate copies are recorded as `links` (the agent offers `msl link` for the copies); a different skill that shares the name is left alone. Detect the kind. Create the git dir and commit the folder as `v1` (with `Upstream-Rev` and an `upstream` branch if it has one). **The skill file is not modified.**
-- **Capture.** Only when the user asks for it ("log feedback on pr-review", "feedback on grill-me: …"). The agent never logs feedback, or suggests it, on its own; automatic capture is a later opt-in (§8). Identify the skill, add it if needed, write a title, a severity, and a free-form body (asked/observed/expected/user said/evidence, trimmed, with no secrets), then `msl feedback add`, which also saves a copy of the conversation. It never edits the skill.
-- **Refine.** Status must be clean. The agent reads the open feedback, writes a brief (themes, then desired behavior), and proposes the smallest edit. A skill-creator tool can draft it. After approval, the edit is applied to the live folder. Then either keep it (`msl keep --fixes …` makes the next version and marks entries applied in it) or try it first (saved automatically; later keep, or `discard`/`restore`).
-- **History, revert, rollback.** `msl history` lists versions with the feedback each fixed, the upstream revision, and feedback counted per version. `msl revert <vN>` undoes one version and keeps the rest. `msl rollback <vN>` restores that version's content. Both create a new version and reopen the feedback the undone versions fixed (`fixed_in`). Rollback warns (and needs `--yes`) when it crosses an upstream merge.
-- **Update.** `msl update <name>`:
-  1. Bring in the new upstream: run `npx skills update` (only `skills-cli` skills have an upstream).
-  2. Record it on `upstream`, then put `mine` back in the live folder, so the user's version stays live.
-  3. If there are no refinements, fast-forward as the next version. Otherwise merge in a temporary worktree (`merge/`) for review: `msl diff --merge` and `--upstream`. The agent resolves conflicts by intent, then `--apply`, `--abort`, or `--take-upstream`.
-  If an installer runs directly instead, status shows `upstream` and the same flow picks it up. `--check` stops after step 2: it reports and shows what upstream changed.
-- **Send upstream.** Only when the user asks. For a `skills-cli` skill, `msl diff --upstream` prints the user's refinements as a patch (binary files included, `--binary`), with a header naming the source repo, the skill's folder in it, and the `git apply --directory=…` command that applies it there (tested against the source layout). The agent drafts an issue (the default) or a PR in its own words, with the patch and no feedback entries, conversation copies, or private details, and posts only after the user approves the exact text: `gh issue create`, or a pre-filled "new issue" link without `gh`; a PR through `gh repo fork`, a branch started from upstream's default branch (a reused fork may carry unrelated commits), `git apply`, a check that the outgoing commits and files are exactly the change, and `gh pr create`. msl itself stays offline and records nothing about it. If the author publishes the change, the next `msl update` merges cleanly.
-- **Lost live edits.** If an update or reinstall overwrites edits that were being tried out (not kept yet), status says so: they're in the stash. `msl diff --saved` previews them, and `msl restore` brings them back. The index is always left on `mine`, so a later `restore` applies cleanly.
+- **First feedback.** `msl feedback add` on a skill msl has never seen tracks it (v1 = what is installed, plus `upstream` if it has a source) and logs the entry. A conversation msl can identify for certain is copied to `sessions/`; otherwise the agent writes the relevant exchange into the entry.
+- **Refine.** `msl refine <name>` prints open feedback, problems with their state, and past changes with how each went. The agent groups entries into problems, proposes the smallest edit, applies it after approval, and runs `msl keep -m … --why … --fixes …`.
+- **Undo.** `msl undo <name>` takes back the latest version (a change or an update); `msl undo <name> cN` one earlier change; `msl rollback <name> vN` a whole version. Always a new version; the feedback the undone change fixed is open again.
+- **Update.** `msl update` for everything, or one skill. A skill with live edits is skipped and named. If an installer was run directly instead (`npx skills update -g`), the author's version is live until the next `msl update`, which puts the user's changes back; status says so.
+- **Share.** `references/share.md`: route by whether the user can push to the source; an issue by default, a pull request on request.
+- **Stop.** `msl remove <name>` archives the record. The skill is untouched.
 
-## 7. Decisions and accepted limits (2026-09-28)
+## 7. Decisions and accepted limits
 
-- **Skills stay in place (no central store).** Considered: moving skills into the workspace and deploying copies. Rejected: two copies of everything, a deploy step, edits made in the tool's own UI getting overwritten, and it couldn't cover skills in team repos. Review-before-update is achieved instead through `msl update`.
-- **meta-skill-loop never edits a skill except to apply an approved change.** The phase-1 "nudge" line inside skills was removed.
-- **Capture is explicit (0.3).** Feedback is logged only when the user asks. Considered: the agent offering to log whenever the user corrects a skill, triggered by the skill's description (it worked in 3 of 3 Claude Code runs), a line in each tool's own rules, hooks, or a line inside each managed skill. Rejected for now: unasked-for offers are noise, rules and hooks are per tool and outside a skill's scope, and editing skills breaks "skills stay untouched". The real-agent test checks that a plain correction neither logs nor suggests logging.
-- **One skill (0.3).** meta-skill-loop is one skill: `SKILL.md` is the entry point and routes to `references/feedback.md` and `references/refine.md`, the shape of Anthropic's skill-creator. One thing to install, update, and remove, one description, one first-use block. Until 0.2 it was three skills (`meta-skill-loop`, `meta-skill-feedback`, `meta-skill-refine`). Neither a reinstall nor `npx skills update -g -y` removes them (the CLI asks only in a terminal), and their old descriptions still offer to log feedback unasked, so `msl` leaves them out of its lists and `msl status` shows the command to remove them. The README also tells upgraders to remove the rules line 0.2 suggested.
+- **Skills stay in place (no central store).** Moving skills into the workspace and deploying copies was rejected: two copies of everything, and edits made in a tool's own UI would be overwritten.
+- **Capture is explicit by default.** Feedback is logged when the user asks. Unasked offers were noise in testing; `msl auto` is the opt-in.
+- **Tracking is implicit.** Logging feedback on a skill starts tracking it. An "add" step the user had to remember was the most common first failure.
+- **Replay, not merge** (§5). The cost: a change must stay small and carry its reason. `msl keep` asks for `--why`, and edits kept without one still work as an unnamed block.
+- **Updates apply without asking when nothing was rewritten.** The agent still reports what happened, and `msl undo` takes it back. `--review` makes one wait anyway.
+- **Outcomes are computed, not stored.** A stored "this worked" goes stale; a count of complaints since doesn't.
+- **One skill, three reference files.** `SKILL.md` routes to `references/feedback.md`, `refine.md` and `share.md`.
+- **Bash, for now.** The commands, the files and the JSON are the contract, so a port would be invisible.
 - **Accepted limits:**
-  - Merging prose is fuzzy: the LLM proposes and the human validates.
+  - Rewriting a change is a judgment: the agent proposes, the user validates.
+  - Change detection happens at `msl` calls, not when a skill is used.
   - A live edit applies to every session at once.
-  - Change detection happens at `msl` calls, not when a skill is used; that isn't possible portably.
-  - Installers run outside `msl update` put upstream live until reconciled.
-  - When the skills CLI can't reach a skill's source it still exits successfully, so `msl update` (and `--check`) can report "up to date" from the last upstream it saw. Sending a change upstream then drafts against that; a PR whose patch doesn't apply falls back to an issue.
-  - A moved skill folder must be re-added.
-  - Conversation copies can be large (megabytes for a long session); they're kept whole for now and can be trimmed later.
-  - In a skill that lives in a git repo, the user's refinements are uncommitted changes in that repo, so `git pull` may ask to commit or stash first. For a team skill, send the change to the repo.
-- **Designed for, not built:**
-  - Publishing feedback and versions to a remote (§8, phase 2). Feedback ids are unique across workspaces for this.
-  - Syncing several machines: each skill's history can be pushed to one private remote under its own branch names, with no change to the local layout.
-  - A richer review UI than the chat diff.
+  - When the `skills` CLI can't reach a source it still exits successfully, so an update can report "up to date" from the last version it saw.
+  - Plugin skills: feedback and reports only. The plugin folder layout is taken from the Claude Code documentation, not yet from a live plugin install.
+  - A moved skill folder must be added again.
+  - Conversation copies are kept whole and can be large.
+- **Designed for, not built:** syncing a workspace between machines (each skill's git dir can be pushed as it is); pooling feedback across a team beyond issues; evaluations built from entries (`asked`, `observed`, `expected` are already separate sections in the JSON, and `hooks/version` is where a runner attaches).
 
 ## 7a. Distribution and releases
 
-- **One package format.** This repo is a standard Agent Skills package: `skills/<name>/SKILL.md`. The only install is `npx skills@latest add SoulEvill/meta-skill-loop --skill meta-skill-loop --agent cursor claude-code codex -g`, the same form as the other Wendao skills: the CLI keeps one real folder in `~/.agents/skills` and links Claude Code's to it. Team and personal skill repos use the same format, so everything installs, updates, and gets managed the same way. meta-skill-loop itself is an ordinary skill: there's no special kind.
-- **Self-contained skill.** `msl` ships inside the skill (`scripts/msl`). First use sets up the workspace (`scripts/msl init` from the installed skill). `~/.meta-skill-loop/bin/msl` is a launcher into the installed skill, so updating the skill updates `msl`, with no stale copy.
-- **Later channels are thin wrappers.** Plugin marketplaces (Claude Code, Cursor, Codex) all accept a folder of skills, so each would be a small manifest at the repo root pointing at `skills/`. Nothing about the layout has to change.
-- **Versions.** Semver in `MSL_VERSION`. A release is a tag `vX.Y.Z` on a commit already on `main`; the release workflow checks that, reruns every test, and publishes a GitHub Release with generated notes. `main` is always the latest release, and users can pin a tag.
-- **Tests.**
-  - Unit/e2e (`tests/run.sh`, bash 5 and macOS bash 3.2).
-  - Skills lint (`tests/lint-skills.sh`).
-  - A real `skills` CLI install (`tests/package.sh`).
-  - All three run in CI on every push and PR.
-  - Real-agent tests (`tests/agent/run.sh`) check outcomes on disk, so one script covers Claude Code, Cursor, and Codex. They're started manually by the owner, with keys stored in a protected environment.
+- **One package format.** This repository is a standard Agent Skills package: `skills/<name>/SKILL.md`. The only install is the README's `npx skills@latest add …` command. meta-skill-loop is an ordinary skill: no special kind.
+- **Self-contained.** `msl` ships inside the skill (`scripts/msl`). First use runs `msl init`, which writes `~/.meta-skill-loop/bin/msl`, a launcher into the installed skill: updating the skill updates `msl`.
+- **Versions.** Semver in `MSL_VERSION`; the data format has its own number (`format: 1`). A release is a tag `vX.Y.Z` on a commit on `main` (see [maintaining.md](maintaining.md)).
+- **Tests.** End-to-end (`tests/run.sh`, bash 5 and macOS bash 3.2), a skills lint, a real `skills` CLI install: all three in CI on every push. Real-agent tests are manual.
 
-## 8. Roadmap
+## 8. What comes next
 
-- **Phase 1:** capture, add, status, refine with approval.
-- **Phase 1.1 (current, releases 0.2–0.3):** per-skill git versions, keep/discard/restore, history, revert and rollback, review-gated `update`, unique feedback ids, conversation copies, no edits to skills except approved ones. The data format is versioned from here on.
-- **Phase 2, publish:** `msl publish <skill>` sends a folder (the skill's latest version, the feedback entries the user approves after reviewing and redacting each section, and a small metadata file) to a remote named in `workspace.yaml`: a git repo, a synced folder, later other systems. The remote runs its own CI to aggregate everyone's feedback and publish an improved skill, which people install with the `skills` CLI and receive through `msl update`. Sending a refinement to the skill's own source is already possible as an issue or PR (§6, Send upstream). Already in place for it: unique ids, `source_url`/`source_path`, one file per entry, a sectioned body.
-- **Phase 3, learn automatically (opt-in, off by default):** a setting to capture feedback without being asked, for all skills or chosen ones (for example, offering to log when the user corrects a skill). The setting will live in `workspace.yaml` (`capture: explicit`, the meaning when it's absent, so today's workspaces need no migration) and per skill in `skill.yaml`. A skill's description is fixed text and can't read a setting, so the mechanism is still to choose: a hook per tool (deterministic, but tool-specific and outside the Agent Skills standard), or a broader description plus a check of the setting before offering. Observers log candidates (`origin: observed`, `confidence`, a `candidate` status; old entries count as explicit), measured against the explicit entries.
-- **Later, not designed yet:** a golden dataset and evals built from feedback (what was asked, what we want, what we don't).
+Built in 0.4: the five-sentence surface, the open contract, the record, update by replay, sharing both ways, git / project / plugin sources, and the three opt-in levels. Not built, in rough order of value:
+
+1. **Evaluations from the record.** Turn entries into cases (what was asked, what happened, what was wanted) and run them on every new version through `hooks/version`. This is what would let `try` go beyond small wording changes.
+2. **A team's pooled record.** Today the route is issues and `--from`. A shared remote for entries would let a skill's owner see everyone's feedback without anyone filing anything.
+3. **Capture without being asked.** Offering to log when the user corrects a skill. It needs a per-tool mechanism (a hook, or a broader description), which is why it is last.
 
 ## 9. Prior art (2026-09)
 
 | Project | Overlap | Gap |
 |---|---|---|
-| [Task Observer](https://github.com/rebelytics/one-skill-to-rule-them-all) | observes sessions, logs corrections, proposes skill improvements | Claude-centric; no source tracking, update merge, or contribution back |
+| [Task Observer](https://github.com/rebelytics/one-skill-to-rule-them-all) | observes sessions, logs corrections, proposes skill improvements | Claude-centric; no source tracking, update, or contribution back |
 | [claude-reflect](https://github.com/BayramAnnakov/claude-reflect) | captures corrections via hooks; `/reflect` applies them | Claude only; writes to CLAUDE.md, not per skill |
 | [claude-reflect-system](https://github.com/haddock-development/claude-reflect-system), [singularity-claude](https://github.com/Shmayro/singularity-claude) | edit skills in place from corrections or scores | Claude only; no upstream story |
-| [retro-skill](https://github.com/netresearch/retro-skill) | PRs learnings to the skill's source repo | Claude only; no per-skill store or merge |
-| [Hermes Agent](https://github.com/nousresearch/hermes-agent) | self-editing skills with a hash lock | locally edited skills skip updates forever; merge only proposed |
+| [retro-skill](https://github.com/netresearch/retro-skill) | PRs learnings to the skill's source repo | Claude only; no per-skill store or update |
+| [Hermes Agent](https://github.com/nousresearch/hermes-agent) | self-editing skills with a hash lock | locally edited skills skip updates forever |
 | [`skills` CLI](https://github.com/vercel-labs/skills), openskills, skillkit | install/update across many agents | update overwrites local edits |
 | [Anthropic skill-creator](https://github.com/anthropics/skills/blob/main/skills/skill-creator/SKILL.md) | eval → feedback → improve loop | authoring time, not in-use feedback |
 
-Capture and in-place refinement are well covered, mostly for Claude Code only. Keeping refinements mergeable across upstream updates, and sending evidence-backed changes back to the source, are essentially unaddressed. That's where meta-skill-loop aims to be useful, across all three tools.
+Capture and in-place refinement are well covered, mostly for Claude Code only. Keeping a user's changes alive across upstream updates, remembering what each change was for and how it went, and sending evidence back to the source are essentially unaddressed. That is where meta-skill-loop aims to be useful, across all three tools.

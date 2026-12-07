@@ -2,23 +2,28 @@
 # msl: the mechanical half of meta-skill-loop.
 #
 # Skills stay where your agent tools load them, and msl never edits one except to
-# apply a change the user approved. Each managed skill has one real folder (other
-# tool folders link to it), and msl keeps a small git repo in $MSL_HOME (default
-# ~/.meta-skill-loop) whose working tree IS that folder:
+# apply a change the user approved. Each tracked skill has one real folder (other
+# tool folders link to it), and msl keeps a record of it in $MSL_HOME (default
+# ~/.meta-skill-loop): a small git repo whose working tree IS that folder,
 #
-#   upstream  pristine versions as published (only for skills someone else publishes)
-#   mine      what the tools load: upstream + your refinements; every commit is a version (v1, v2, …)
+#   upstream  the versions as published (only for skills that have a source)
+#   mine      what the tools load: one upstream version plus your changes; every
+#             commit is a version (v1, v2, …)
 #
-# Feedback entries are plain files next to that repo. The agent does the judgment
-# (writing feedback, proposing edits, resolving merges); msl does the bookkeeping.
+# and, as plain files next to it, the feedback entries, the changes you made (each
+# with its reason) and the problems they were for. An update replays your changes on
+# the new upstream. The agent does the judgment (writing feedback, proposing edits,
+# rewriting a change that no longer fits); msl does the bookkeeping. The files and
+# the --json output are a published format (docs/format.md): any other tool or loop
+# can read and write the same record.
 #
 # Portable on purpose: bash 3.2 (macOS default), POSIX userland, git. node is used
-# only if present, to read the `skills` CLI lock file; npx only by `msl update`.
+# only if present, to read the `skills` CLI lock files; npx only by `msl update`.
 
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR 2>/dev/null || true
 
-MSL_VERSION="0.3.0"
+MSL_VERSION="0.4.0"
 MSL_FORMAT=1
 MSL_HOME="${MSL_HOME:-$HOME/.meta-skill-loop}"
 TAB="$(printf '\t')"
@@ -1443,15 +1448,22 @@ cmd_init() {
     cat > "$MSL_HOME/README.md" <<'EOF'
 # meta-skill-loop workspace
 
-Your feedback and skill versions. Skills themselves live where your tools load them.
-This folder can contain private work (feedback evidence, copies of conversations):
-never push it anywhere public.
+The record of your skills: feedback, versions, your changes and why. The skills
+themselves live where your tools load them. This folder can contain private work
+(feedback evidence, copies of conversations): never push it anywhere public.
 
-    workspace.yaml                   format version, and this workspace's id (used in feedback ids)
+    workspace.yaml                   format version, this workspace's id (used in feedback ids), settings
     skills/<name>/skill.yaml         the skill's folder, where else it's linked from, its source
     skills/<name>/git/               its versions: branch "mine" (what runs), "upstream" (as published)
     skills/<name>/feedback/          one file per feedback entry
+    skills/<name>/changes/           one file per change you made: what, why, and its state
+    skills/<name>/problems/          named groups of feedback entries
     sessions/                        copies of the conversations feedback was logged in
+    hooks/                           optional programs run after an entry is logged or a version made
+    archive/                         records of skills you stopped tracking, and copies set aside
+
+Everything is plain text and git; the format is described in docs/format.md of
+https://github.com/SoulEvill/meta-skill-loop
 EOF
   fi
   ensure_launcher
@@ -3115,30 +3127,43 @@ usage() {
   cat <<EOF
 msl $MSL_VERSION: meta-skill-loop bookkeeping (data in $(tilde "$MSL_HOME"))
 
-  msl feedback add <name> -t <title> [--severity P0|P1|P2|P3|nit] [--tool T] [--version vN]
-                   [--session FILE|none] < body      log feedback (starts tracking the skill if new)
-  msl refine <name>                  everything needed to propose a change: state, folder, feedback, versions
-  msl keep <name> -m <summary> [--fixes fb-…,fb-…]   live edits become the next version
-  msl undo <name> [vN]               undo the latest change (or one version); a new version
-  msl update [<name>] [--check]      take upstream updates, for one skill or all of them
+The loop
+  msl feedback add <name> -t <title> < body    log feedback (starts tracking the skill if new)
+        [--severity P0|P1|P2|P3|nit] [--tool T] [--version vN] [--session FILE|none]
+        [--problem pN] [--change cN] [--from <url>] [--field key=value]…
+  msl refine <name>                  everything needed to propose a change, in one call
+  msl keep <name> -m <summary> --why <reason> [--fixes fb-…,fb-…] [--trial]
+                                     live edits become the next version, recorded as a change
+  msl undo <name> [cN|vN]            undo the latest change, an earlier one, or the last update
+  msl update [<name>] [--check] [--review]     take new upstream versions; your changes are replayed
+  msl share <name>                   what could go back to the author; --patch cN; --sent <url> …
   msl status [name]                  tracked skills, versions, open feedback, what needs attention
 
-  msl add [name|path]                start tracking a skill (not modified); no name: list installed skills
-  msl link <name>                    make other tool folders' copies links to the skill's one folder
-  msl remove <name>                  stop tracking it (data archived; skill untouched)
-
-  msl feedback list <name> [--all]
+The record
+  msl changes <name> [cN]            your changes, why each was made, how each went
+  msl problem add <name> -t <title> [--want <behavior>] [--entries fb-…] | assign | list
+  msl feedback list [name] [--all]
   msl feedback mark <fb-id> open|applied|declined [--fixed-in vN]
-
+  msl history <name>                 every version
   msl diff <name> [vA [vB] | --upstream | --merge | --saved]
-  msl discard <name>                 throw away live edits (saved: msl restore brings them back)
-  msl restore <name>
-  msl history <name>
-  msl revert <name> <vN>             undo one version, keep the rest
-  msl rollback <name> <vN> [--yes]   go back to a version
-  msl update <name> --apply [-m s] [--fixes ids] | --abort | --take-upstream | --no-fetch
 
+Skills
+  msl add [name|path] [--as <key>]   start tracking a skill (not modified); no name: list installed skills
+  msl source <name> [<git-url> [--path dir] [--ref ref]]   where it comes from; set it for a skill copied by hand
+  msl link <name>                    make other tool folders' copies links to the skill's one folder
+  msl remove <name>                  stop tracking it (record archived; skill untouched)
+  msl auto [<name>] [off|notice|propose|try]   how much happens unasked (default: off)
+  msl confirm <name> <cN>            a change on trial stays
+
+More
+  msl update <name> --continue | --covered | --skip     after an update stopped at a change
+  msl update <name> --apply [-m s] [--fixes ids] | --abort | --take-upstream | --no-fetch
+  msl discard <name> | msl restore <name>      throw away live edits | bring them back
+  msl rollback <name> <vN> [--yes]   go back to a version
   msl path <name> | msl git <name> <git args…> | msl init | msl version
+
+For other tools: status, refine, changes, problem list, feedback list, history and share
+take --json; ~/.meta-skill-loop/hooks/feedback and …/hooks/version run after those events.
 EOF
 }
 

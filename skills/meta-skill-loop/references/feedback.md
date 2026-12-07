@@ -9,9 +9,7 @@ Capture one piece of feedback about a skill as an entry, then get back to what t
    - If the user hasn't said what went wrong, in this request or just before it, ask in one line. Don't build the entry from earlier turns on your own.
    - If that skill only hands off to another skill (for example, "use the grilling skill"), log the feedback on the skill whose instructions actually produced the behavior.
 
-2. **Make sure it's managed.** Run `msl status <name>`. If it isn't managed, run `msl add <name>` and tell the user in one line that it's now managed. The skill itself is not modified. If `msl add` finds no skill by that name (a typo, or not installed), run `msl add` with no name and ask the user which one they meant.
-
-3. **Write the entry.**
+2. **Write the entry.**
    - **Title:** one line naming the problem, e.g. "Buries the real bug under style nits".
    - **Severity:**
 
@@ -34,7 +32,7 @@ Capture one piece of feedback about a skill as an entry, then get back to what t
 
    Leave out secrets, credentials, tokens, customer data, and anything the user wouldn't want stored. When unsure, summarize instead of quoting.
 
-4. **Log it.** Pipe the body to `msl feedback add` with the title, severity, and `--tool` (the agent you're running in: `cursor`, `codex`, `claude-code`, or another name):
+3. **Log it.** Pipe the body to `msl feedback add` with the title, severity, and `--tool` (the agent you're running in: `cursor`, `codex`, `claude-code`, or another name):
 
    ```sh
    ~/.meta-skill-loop/bin/msl feedback add pr-review -t "Buries the real bug under style nits" --severity P2 --tool cursor <<'EOF'
@@ -55,14 +53,19 @@ Capture one piece of feedback about a skill as an entry, then get back to what t
    EOF
    ```
 
-   msl records which version of the skill the feedback is about. If it's about an earlier version (for example, a change the user just undid), add `--version vN`.
+   msl records which version of the skill the feedback is about, and starts tracking the skill if it wasn't tracked yet (the skill itself is not modified). Add these when they apply:
+   - `--change <cN>` when the complaint is about a change made to the skill (`msl changes <name>` lists them). A change that was on trial is then undone at once: tell the user.
+   - `--problem <pN>` when it is one more case of a problem already named (`msl problem list <name>`).
+   - `--version <vN>` when it is about an earlier version (for example, a change the user just undid).
 
-5. **Confirm and continue.** Report the entry id and the skill in one line ("Logged fb-k3x9a2-012 for pr-review."). If the user also wants the current task redone the right way, do it now. The feedback is recorded either way.
+   If msl finds no skill by that name (a typo, or not installed), run `msl add` with no name and ask the user which one they meant.
+
+4. **Confirm and continue.** Report the entry id and the skill in one line ("Logged fb-k3x9a2-012 for pr-review."), plus "now tracking" if msl said so. If msl adds that the skill "is worth refining now", do what that note says. If the user also wants the current task redone the right way, do it now. The feedback is recorded either way.
 
 ## Notes
 
 - Log one entry per distinct problem. If the user gives several unrelated complaints, log several entries.
 - If the same problem was already logged (`msl feedback list <name>`), log it anyway, since the user asked and a repeat shows a pattern, and mention the earlier entry's id.
 - If writing is blocked (a sandbox, or a permission prompt the user declines), show the full `msl feedback add …` command so the user can run it.
-- Don't fix the skill here, even if the fix looks obvious. Suggest "refine <skill>" instead.
+- Don't fix the skill here, even if the fix looks obvious, unless a note from msl says to (the user chose that with `msl auto`). Otherwise suggest "refine <skill>".
 - Log only what the user asked you to log, and don't suggest logging anything else.

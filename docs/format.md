@@ -1,0 +1,152 @@
+# The record format
+
+meta-skill-loop keeps one record per skill: the feedback on it, the changes made to it and why, and its versions. The record is plain text and git, on the user's machine, and this page is its contract. Anything that reads or writes it the way this page says keeps working with `msl` and with every other tool that does the same: an evaluation runner, a dashboard, a different refining loop.
+
+The container is fixed (where things are stored, and in what form). What you do with it is not: nothing here assumes the loop that ships with meta-skill-loop.
+
+`format: 1` in `workspace.yaml` names this version of the format. Rules for change are at the end.
+
+## Three ways in
+
+1. **Read with `--json`.** `msl status`, `refine`, `changes`, `problem list`, `feedback list`, `history` and `share` print one JSON object each. This is the easiest way and the one to prefer.
+2. **Write with `msl`.** `feedback add`, `problem add`, `keep`, `undo`, `update`, `share --sent`. They take the workspace lock, validate, and raise hook events.
+3. **Read the files.** Everything below. Write files directly only where this page says you may.
+
+Every JSON object starts with `"msl": "<version>", "format": 1`. Values are strings, except the few numbers, booleans and lists shown. Fields can be added in later versions: ignore the ones you don't know.
+
+## Layout
+
+```
+~/.meta-skill-loop/                  (or $MSL_HOME)
+  workspace.yaml                     format, id (used in feedback ids), created, auto
+  skills/<skill>/
+    skill.yaml                       where the skill is and where it comes from
+    git/                             its versions (a git dir whose work tree is the skill's folder)
+    feedback/fb-<ws>-<n>.md          one entry each
+    changes/c<n>.md                  one change each
+    problems/p<n>.md                 one named problem each
+    merge/, replay, replay.conflicts an update in progress (internal; don't rely on them)
+  sessions/                          copies of conversations (private)
+  hooks/feedback, hooks/version      optional programs
+  archive/                           records of skills no longer tracked
+```
+
+`<skill>` is the name msl knows the skill by: its own name, or the one given with `msl add <path> --as <name>` when two skills share a name. It is the `skill` in every file and JSON object.
+
+## skill.yaml
+
+Plain `key: value` lines; `links:` is a list and comes last.
+
+| Field | Meaning |
+|---|---|
+| `name` | the skill's name here (same as the folder) |
+| `skill` | the name it is installed under, when that differs |
+| `kind` | `local` (your own), `skills-cli` (installed by the `skills` CLI), `git` (a folder in a git repository, set with `msl source`), `plugin` (comes with a Claude Code plugin) |
+| `source_url`, `source_path`, `source_ref` | the repository it comes from, the folder in it, and a branch or tag if one was named |
+| `lock` | for `skills-cli` skills installed in a project: that project's `skills-lock.json` |
+| `plugin`, `plugin_path` | for `plugin` skills: `<marketplace>/<plugin>`, and the folder inside a plugin version |
+| `path` | the one real folder the skill is loaded from |
+| `links` | other tool folders that load it |
+| `auto` | `off`, `notice`, `propose` or `try`, when set for this skill |
+| `added` | date |
+
+## Records: entries, changes, problems
+
+All three are Markdown files with a header of `key: value` lines between two `---` lines, then free text. In JSON each is an object with every header field as a string, plus `body` (the text) and `sections` (each `## Heading` in the text, keyed by the heading in lowercase with `_` for spaces and punctuation; the same heading twice is one section).
+
+### A feedback entry: `feedback/fb-<ws>-<n>.md`
+
+| Field | Meaning |
+|---|---|
+| `id` | `fb-<workspace id>-<number>`, unique across the workspace |
+| `skill`, `title`, `at` | which skill, one line, UTC time |
+| `version` | the version it is about: `v3`, or `v3+edits` when live edits were present |
+| `tool` | where it was logged: `cursor`, `codex`, `claude-code`, `report`, or any name |
+| `severity` | `P0` harmful, `P1` wrong result, `P2` worked badly (default), `P3` friction, `nit` |
+| `status` | `open`, `applied` (fixed; see `fixed_in`), `declined` |
+| `fixed_in` | the version that fixed it |
+| `base` | the published revision the skill was built on at the time |
+| `problem` | the problem it belongs to (`p2`) |
+| `change` | the change it complains about (`c3`) |
+| `from` | the address of the report it was taken from (logged once per address) |
+| `reported` | the address it was reported to |
+| `session` | a private copy of the conversation |
+
+The text is free. The shipped loop uses the sections `Asked`, `Observed`, `Expected`, `User said`, `Evidence`, `Conversation`; an evaluation can be built from `asked`, `observed` and `expected` in `sections`.
+
+**Your own fields.** `msl feedback add … --field key=value` adds a header field (lowercase letters, digits, `_`). msl keeps fields it doesn't know through every operation. Names starting with `x_` will never be used by msl; prefer them for anything of your own.
+
+### A change: `changes/c<n>.md`
+
+One per change kept with `msl keep`. The text is the reason: the behavior wanted, and why.
+
+| Field | Meaning |
+|---|---|
+| `id`, `skill`, `title`, `at` | `c<n>`, numbered per skill |
+| `version` | the version that made it |
+| `status` | part of your version: `local`, `trial` (kept unasked, undone by a complaint that names it), `offered` (sent to the author; see `url`). Not part of it any more: `adopted` (the published version has it; `adopted_in`), `undone`, `folded` (carried inside a later change; `folded_into`) |
+| `was`, `ended` | the status before it ended, and the version that ended it |
+| `fixes` | the feedback it fixed (comma-separated; `none` for a change that fixed nothing) |
+| `commit` | the commit that applies this change on the published version your skill is built on now |
+| `commit.<rev>` | the commit that applied it on an earlier published version, kept so that going back finds it |
+| `url` | where it was offered |
+
+JSON adds `outcome`: `held` (no complaint since), `regressed` (an open entry names it, or reopens a problem it fixed), `trial`, `undone`, `adopted`, `folded`; and `outcome_detail`, a sentence.
+
+### A problem: `problems/p<n>.md`
+
+A named group of entries: one complaint seen more than once. The text is the behavior wanted instead. Fields: `id`, `skill`, `title`, `at`. Which entries belong to it is on the entries (`problem: p1`), never stored twice.
+
+JSON adds `state`: `open`, `fixed`, `regressed` (open again after a fix), `declined`, `empty`; and the counts `open`, `applied`, `declined`.
+
+## Versions: the git dir
+
+`skills/<skill>/git` is an ordinary git directory whose work tree is the skill's folder. Read it with any git: `git --git-dir ~/.meta-skill-loop/skills/<skill>/git log mine` (or `msl git <skill> …`).
+
+- **`mine`**: what the tools load. Every commit is a version, tagged `v1`, `v2`, …; the subject is `vN: <what changed>`.
+- **`upstream`**: the published versions, for skills that have a source. Each commit has a line `Upstream-Rev: <revision>` in its message.
+- A version's message has a line `Base: <commit on upstream>`: the published version it is built on. Versions from before 0.4 lack it; for them it is the last upstream commit in their history. A version that took an update has `upstream` as its second parent and an `Upstream-Rev:` line.
+- `refs/msl/changes/c<n>` points at each change's current commit.
+
+Your version is always "the base, plus the changes whose status is local, trial or offered, in order". `msl update` relies on that: it applies those commits to the new published version one by one.
+
+Don't commit to these branches yourself. Use `msl keep`, `msl undo`, `msl update`.
+
+## JSON, command by command
+
+| Command | Object |
+|---|---|
+| `msl status [skill] --json` | `skills`: a list of `skill`, `name` (as installed), `kind`, `version`, `live_edits` (bool), `state` (`clean`, `changed`, `upstream`, `missing`), `open` (number), `path`, `links` (list), `source_url`, `source_path`, `base`, `update_pending` (bool), `update_stopped_at`, `auto`, `ready` (list of reasons it is worth refining now) |
+| `msl refine <skill> --json` | `skill`, `version`, `state`, `update_pending`, `update_stopped_at`, `path`, `auto`, `ready`, and the lists `feedback` (open entries), `problems`, `changes` |
+| `msl feedback list [skill] [--all] --json` | `feedback`: entries (open ones, or all) |
+| `msl changes <skill> --json` | `skill`, `changes` |
+| `msl problem list <skill> --json` | `skill`, `problems` |
+| `msl history <skill> --json` | `skill`, `versions`: a list of `version`, `date`, `change`, `live` (bool), `feedback` (number logged against it), `fixes` (list), `took_upstream` |
+| `msl share <skill> --json` | `skill`, `version`, `base`, `behind` (bool: a newer published version is recorded), `report_line`, `source_url`, `source_path`, `changes` (local, trial, offered), `feedback` (open, not reported) |
+
+## Writing
+
+| To do this | Run |
+|---|---|
+| log an entry (tracks the skill if new) | `msl feedback add <skill> -t <title> [--severity …] [--tool …] [--problem pN] [--change cN] [--from <url>] [--field k=v]… < text` |
+| close or reopen an entry | `msl feedback mark <id> open\|applied\|declined [--fixed-in vN]` |
+| name a problem, add entries to it | `msl problem add <skill> -t <title> [--want <behavior>] [--entries ids]`, `msl problem assign <skill> <pN> <ids>` |
+| make the live edits a version and a change | `msl keep <skill> -m <summary> --why <reason> [--fixes ids] [--trial]` |
+| take a change back | `msl undo <skill> [cN]` |
+| record what was sent to the author | `msl share <skill> --sent <url> [--changes ids] [--feedback ids]` |
+
+You may also write these files directly, while no `msl` command is running: a new entry file (with a fresh id from the same numbering), or a header field of your own on an existing record. Leave msl's own fields, the git dir, and an update in progress to `msl`.
+
+## Hooks
+
+An executable `~/.meta-skill-loop/hooks/feedback` runs after an entry is logged, with the arguments `feedback <skill> <fb-id>`; `hooks/version` runs after a new version, with `version <skill> <vN>` (v1 included). They run after the command has finished and released the workspace, may call `msl`, and can't make a command fail. This is where another loop plugs in: run an evaluation on every new version, mirror entries elsewhere, open a refinement when `ready` is not empty.
+
+## Leaving
+
+Nothing is tied to this tool. `msl remove <skill>` archives the record and leaves the skill exactly as it is, your changes included. The versions are a normal git repository, the rest is Markdown. A skill never needs meta-skill-loop to run.
+
+## Stability
+
+- Within `format: 1`, fields and commands are only added. A field keeps its meaning; a status or state value may be added, so treat unknown values as "something else", not as an error.
+- A change that would break a reader gets `format: 2`, and `msl` will migrate a workspace when it first runs.
+- Unknown header fields are always preserved.
