@@ -261,6 +261,57 @@ msl add brandnew >/dev/null
 check "undo at v1 has nothing to undo" fails msl undo brandnew
 msl remove tidy >/dev/null; msl remove brandnew >/dev/null; rm -rf "$HOME/.cursor/skills/tidy" "$HOME/.cursor/skills/brandnew"
 
+echo "the open contract: fields, JSON, hooks"
+json_ok() { # stdin is valid JSON? (checked with node or python3 when one is installed)
+  if command -v node >/dev/null 2>&1; then node -e 'JSON.parse(require("fs").readFileSync(0, "utf8"))'
+  elif command -v python3 >/dev/null 2>&1; then python3 -c 'import json, sys; json.load(sys.stdin)'
+  else cat >/dev/null; fi
+}
+skill "$HOME/.cursor/skills/jsn" jsn "Emit things."
+jid="$(printf '## Asked\n"quote" and back\\slash and\ttab\n\n## Observed\nline one\nline two\n' | msl feedback add jsn -t 'Says "hi" \ badly' --field origin=my-loop --field score=3 | awk 'NR == 1 { print $1 }')"
+jf="$HOME/.meta-skill-loop/skills/jsn/feedback/$jid.md"
+check "a writer can add its own fields" grep -q '^origin: my-loop$' "$jf"
+check "more than one" grep -q '^score: 3$' "$jf"
+check "but not the fields msl sets" fails_on x msl feedback add jsn -t t --field status=applied
+check "a field needs a key and a value" fails_on x msl feedback add jsn -t t --field novalue
+check "a field key is lowercase letters, digits and _" fails_on x msl feedback add jsn -t t --field Bad-Key=1
+msl feedback mark "$jid" declined >/dev/null; msl feedback mark "$jid" open >/dev/null
+check "a writer's fields survive msl's own edits" grep -q '^origin: my-loop$' "$jf"
+out="$(msl feedback list jsn --json)"
+check "feedback list --json is valid JSON" json_ok <<<"$out"
+has "it carries the format version" "$out" '"format":1'
+has "quotes and backslashes are escaped" "$out" '"title":"Says \"hi\" \\ badly"'
+has "a writer's fields are included" "$out" '"origin":"my-loop"'
+has "the body keeps its line breaks" "$out" 'line one\nline two'
+has "sections are split out by heading" "$out" '"observed":"line one\nline two"'
+out="$(msl feedback list --json)"
+check "feedback list --json with no name is valid JSON" json_ok <<<"$out"
+has "and covers every skill" "$out" '"skill":"grill-me"'
+has "feedback list with no name lists every skill's open entries" "$(msl feedback list)" "skill: jsn"
+out="$(msl status --json)"
+check "status --json is valid JSON" json_ok <<<"$out"
+has "status --json has the state" "$out" '"key":"jsn","skill":"jsn","kind":"local","version":"v1","live_edits":false,"state":"clean","open":1'
+check "status --json for one skill is valid JSON" json_ok <<<"$(msl status jsn --json)"
+echo "More." >> "$HOME/.cursor/skills/jsn/SKILL.md"; msl keep jsn -m 'second "version"' --fixes "$jid" >/dev/null
+out="$(msl history jsn --json)"
+check "history --json is valid JSON" json_ok <<<"$out"
+has "history --json lists versions with what each fixed" "$out" "\"version\":\"v2\",\"date\":\"$(date -u +%Y-%m-%d)\",\"change\":\"second \\\"version\\\"\",\"live\":true,\"feedback\":0,\"fixes\":[\"$jid\"]"
+mkdir -p "$HOME/.meta-skill-loop/hooks"
+# shellcheck disable=SC2016  # the hook scripts expand these when they run
+printf '#!/bin/sh\necho "$@" >> "$HOME/hook.log"\n' > "$HOME/.meta-skill-loop/hooks/feedback"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\necho "$@" >> "$HOME/hook.log"\n"$HOME/.meta-skill-loop/bin/msl" status "$2" >> "$HOME/hook.log"\nexit 3\n' > "$HOME/.meta-skill-loop/hooks/version"
+chmod +x "$HOME/.meta-skill-loop/hooks/feedback" "$HOME/.meta-skill-loop/hooks/version"
+hid="$(echo x | msl feedback add jsn -t hooked | awk 'NR == 1 { print $1 }')"
+has "a feedback hook runs with the skill and the entry id" "$(cat "$HOME/hook.log")" "feedback jsn $hid"
+echo "Again." >> "$HOME/.cursor/skills/jsn/SKILL.md"
+has "a failing hook doesn't fail the command" "$(msl keep jsn -m third 2>/dev/null)" "v3 kept"
+has "a version hook runs with the skill and the version" "$(cat "$HOME/hook.log")" "version jsn v3"
+has "a hook can call msl" "$(cat "$HOME/hook.log")" "jsn                      local      v3"
+check "no lock is left behind" test ! -e "$HOME/.meta-skill-loop/lock"
+rm -rf "$HOME/.meta-skill-loop/hooks" "$HOME/hook.log"
+msl remove jsn >/dev/null; rm -rf "$HOME/.cursor/skills/jsn"
+
 echo "one folder per skill"
 skill "$HOME/.agents/skills/multi" multi
 skill "$HOME/.claude/skills/multi" multi
@@ -297,7 +348,17 @@ has "a different skill with the same name is not grouped" "$out" "is a different
 echo "Tweak." >> "$HOME/.cursor/skills/pr-review/SKILL.md"
 (cd "$HOME/team" && msl keep pr-review -m tweak >/dev/null)
 lacks "keeping one never overwrites the other" "$(cat "$HOME/team/.cursor/skills/pr-review/SKILL.md")" "Tweak."
-msl remove pr-review >/dev/null
+has "the second one is offered its own name" "$out" "msl add ~/team/.cursor/skills/pr-review --as <name>"
+has "adding it by path without a name says how" "$(msl add "$HOME/team/.cursor/skills/pr-review" 2>&1 || true)" "give it its own name here"
+has "--as tracks a second skill with the same name" "$(msl add "$HOME/team/.cursor/skills/pr-review" --as team-pr-review)" "added team-pr-review (local) as v1"
+check "its record keeps the name it is installed under" grep -q '^skill: pr-review$' "$HOME/.meta-skill-loop/skills/team-pr-review/skill.yaml"
+has "both are tracked, each from its own folder" "$(msl status team-pr-review)" "/team/.cursor/skills/pr-review"
+has "add lists it under the name it is tracked as" "$(cd "$HOME/team" && msl add)" "managed  pr-review (as team-pr-review)"
+echo x | msl feedback add team-pr-review -t "team one" >/dev/null
+has "feedback goes to the one named" "$(msl feedback list team-pr-review)" "skill: team-pr-review"
+lacks "and not to the other" "$(msl feedback list pr-review)" "team one"
+check "a name with a slash is rejected" fails msl add "$HOME/team/.cursor/skills/pr-review" --as a/b
+msl remove pr-review >/dev/null; msl remove team-pr-review >/dev/null
 
 echo "skills CLI upstream: update, merge, conflicts"
 skill "$HOME/.agents/skills/grilling" grilling "Ask the whole frontier in one round.
@@ -305,6 +366,9 @@ Keep going until done."
 lock grilling aaaaaaaaaaaa
 has "add detects the skills CLI" "$(msl add grilling)" "(skills-cli, from https://github.com/acme/skills.git (skills/grilling))"
 check "source is recorded as url and path" grep -q '^source_path: skills/grilling$' "$HOME/.meta-skill-loop/skills/grilling/skill.yaml"
+bid="$(echo x | msl feedback add grilling -t "about the published text" | awk 'NR == 1 { print $1 }')"
+check "an entry records the published version it was about" grep -q '^base: aaaaaaaaaaaa$' "$HOME/.meta-skill-loop/skills/grilling/feedback/$bid.md"
+msl feedback mark "$bid" declined >/dev/null
 sed 's/Ask the whole frontier in one round./Ask at most 3 questions per round./' "$HOME/.agents/skills/grilling/SKILL.md" > "$HOME/x" && mv "$HOME/x" "$HOME/.agents/skills/grilling/SKILL.md"
 msl keep grilling -m "3 questions" >/dev/null
 out="$(msl diff grilling --upstream)"

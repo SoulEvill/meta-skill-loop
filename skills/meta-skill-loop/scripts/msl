@@ -116,6 +116,101 @@ set_field() { # file key [value]
   mv "$tmp" "$1"
 }
 
+# ------------------------------------------------------------------- JSON ---
+# For other tools: every read command takes --json. Strings only, plus the few
+# numbers, booleans and lists named below; fields msl doesn't know pass through.
+
+JSON_ESC='
+  function esc(s,   i, c, o) {
+    if (index(s, "\\") == 0 && index(s, "\"") == 0 && s !~ /[\001-\037]/) return s
+    o = ""
+    for (i = 1; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c == "\\") o = o "\\\\"
+      else if (c == "\"") o = o "\\\""
+      else if (c == "\t") o = o "\\t"
+      else if (c < " ") o = o " "
+      else o = o c
+    }
+    return o
+  }'
+
+# TSV rows on stdin -> a JSON array of objects. Arguments name the columns; a name
+# ending in :n is a number, :b a boolean (1 = true), :l a list (items separated by \037).
+tsv_json() {
+  awk -F '\t' -v keys="$*" "$JSON_ESC"'
+    BEGIN { nk = split(keys, k, " "); printf "[" }
+    {
+      printf "%s{", (NR > 1 ? "," : "")
+      for (i = 1; i <= nk; i++) {
+        name = k[i]; type = "s"
+        if (name ~ /:[nbl]$/) { type = substr(name, length(name)); name = substr(name, 1, length(name) - 2) }
+        printf "%s\"%s\":", (i > 1 ? "," : ""), name
+        if (type == "n") printf "%d", $i + 0
+        else if (type == "b") printf "%s", ($i == "1" ? "true" : "false")
+        else if (type == "l") {
+          printf "["; m = split($i, it, "\037")
+          for (j = 1; j <= m; j++) if (it[j] != "") printf "%s\"%s\"", (j > 1 ? "," : ""), esc(it[j])
+          printf "]"
+        } else printf "\"%s\"", esc($i)
+      }
+      printf "}"
+    }
+    END { printf "]" }'
+}
+
+# Files with a `key: value` header and a free-form body (feedback entries, changes,
+# problems) -> JSON objects, comma-separated. Every header field becomes a string;
+# "body" is the text below the header; "sections" maps each "## Heading" in it to its text.
+records_json() {
+  [ $# -gt 0 ] || return 0
+  awk "$JSON_ESC"'
+    function trim(t) { while (substr(t, 1, 2) == "\\n") t = substr(t, 3); while (substr(t, length(t) - 1) == "\\n") t = substr(t, 1, length(t) - 2); return t }
+    function endsec() { if (sec != "") secs = secs (secs == "" ? "" : ",") "\"" esc(sec) "\":\"" trim(sectext) "\""; sec = ""; sectext = "" }
+    function flush() {
+      if (!seen) return
+      endsec()
+      printf "%s{%s%s\"body\":\"%s\",\"sections\":{%s}}", (n++ ? "," : ""), hdr, (hdr == "" ? "" : ","), trim(body), secs
+    }
+    FNR == 1 { flush(); seen = 1; fm = ($0 == "---"); hdr = body = secs = sec = sectext = ""; if (fm) next }
+    fm && $0 == "---" { fm = 0; next }
+    fm {
+      i = index($0, ": ")
+      if (i > 1) hdr = hdr (hdr == "" ? "" : ",") "\"" esc(substr($0, 1, i - 1)) "\":\"" esc(substr($0, i + 2)) "\""
+      next
+    }
+    {
+      sub(/\r$/, "")
+      body = body (body == "" ? "" : "\\n") esc($0)
+      if ($0 ~ /^## /) { endsec(); sec = tolower(substr($0, 4)); gsub(/[^a-z0-9]+/, "_", sec); sub(/^_/, "", sec); sub(/_$/, "", sec) }
+      else if (sec != "") sectext = sectext (sectext == "" ? "" : "\\n") esc($0)
+    }
+    END { flush() }' "$@"
+}
+
+json_head() { printf '{"msl":"%s","format":%s,' "$MSL_VERSION" "$MSL_FORMAT"; }
+
+# ------------------------------------------------------------------ hooks ---
+# An executable ~/.meta-skill-loop/hooks/<event> runs once the command that caused
+# the event has finished, with the event name, the skill, and an id as arguments:
+# `feedback <skill> <fb-id>` after an entry is logged, `version <skill> <vN>` after a
+# new version. A hook may call msl (those calls raise no further events), and it
+# can't make an msl command fail.
+queue_hook() {
+  [ -z "${MSL_IN_HOOK:-}" ] || return 0
+  [ -x "$MSL_HOME/hooks/$1" ] || return 0
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$MSL_HOME/lock/events"
+}
+
+run_hooks() {
+  local ev skill id
+  [ -f "$MSL_HOME/lock/events" ] || return 0
+  while IFS="$TAB" read -r ev skill id; do
+    env MSL_HOME="$MSL_HOME" MSL_IN_HOOK=1 "$MSL_HOME/hooks/$ev" "$ev" "$skill" "$id" </dev/null >&2 \
+      || warn "the $ev hook failed (ignored): $MSL_HOME/hooks/$ev"
+  done < "$MSL_HOME/lock/events"
+}
+
 # ---------------------------------------------------------------- workspace ---
 
 ws_id() { field "$MSL_HOME/workspace.yaml" id; }
@@ -126,6 +221,7 @@ ensure_ws() { [ -f "$MSL_HOME/workspace.yaml" ] || cmd_init >/dev/null; }
 # on the same files. A lock left behind by a process that no longer runs is cleared.
 lock_workspace() {
   local d="$MSL_HOME/lock" n=0 pid
+  [ -z "${MSL_IN_HOOK:-}" ] || return 0   # a hook runs inside the command that holds the lock
   mkdir -p "$MSL_HOME"
   until mkdir "$d" 2>/dev/null; do
     pid="$(cat "$d/pid" 2>/dev/null || true)"
@@ -138,7 +234,7 @@ lock_workspace() {
   trap unlock_workspace EXIT
 }
 
-unlock_workspace() { rm -rf "$MSL_HOME/lock"; }
+unlock_workspace() { run_hooks || true; rm -rf "$MSL_HOME/lock"; }
 
 new_ws_id() {
   local id=""
@@ -235,6 +331,22 @@ meta_get() { field "$(meta_file "$1")" "$2"; }
 
 meta_path() { untilde "$(meta_get "$1" path)"; }
 
+# A tracked skill is known to msl by its key: normally the skill's own name, or the
+# name given with `msl add <path> --as <key>` when two skills share a name. The name
+# the skill is installed under (what the skills CLI knows it by) is kept separately.
+skill_name() { local n; n="$(meta_get "$1" skill)"; printf '%s\n' "${n:-$1}"; }
+
+# Every folder a tracked skill is loaded from, as "physical-dir TAB key".
+managed_folders() {
+  local k p phys
+  for k in $(managed_names | tr '\n' ' '); do
+    { meta_path "$k"; meta_links "$k"; } | while IFS= read -r p; do
+      phys="$(abspath "$p" || true)"
+      [ -z "$phys" ] || printf '%s\t%s\n' "$phys" "$k"
+    done
+  done
+}
+
 # Other install locations of the skill; each should be a link to its folder.
 meta_links() {
   awk '/^links:/ { p = 1; next } p && /^  - / { print substr($0, 5); next } p { exit }' \
@@ -249,11 +361,13 @@ managed_names() {
   return 0
 }
 
-write_meta() { # name kind source_url source_path added path links...
-  local name="$1" kind="$2" url="$3" spath="$4" added="$5" path="$6" p
-  shift 6
+write_meta() { # key kind source_url source_path added path installed-name links...
+  local name="$1" kind="$2" url="$3" spath="$4" added="$5" path="$6" installed="$7" p
+  shift 7
   {
-    printf 'name: %s\nkind: %s\n' "$name" "$kind"
+    printf 'name: %s\n' "$name"
+    [ "$installed" = "$name" ] || printf 'skill: %s\n' "$installed"
+    printf 'kind: %s\n' "$kind"
     [ -z "$url" ] || printf 'source_url: %s\n' "$url"
     [ -z "$spath" ] || printf 'source_path: %s\n' "$spath"
     printf 'added: %s\npath: %s\n' "$added" "$(tilde "$path")"
@@ -306,6 +420,8 @@ is_dirty() { [ "$(live_tree)" != "$(mine_tree)" ]; }
 upstream_revs() { has_upstream || return 0; g log upstream --format=%B | awk '/^Upstream-Rev: /{ print $2 }'; }
 upstream_trees() { has_upstream || return 0; g log upstream --format=%T; }
 latest_upstream_rev() { upstream_revs | sed -n 1p; }
+# The upstream revision your current version is based on.
+base_rev() { g log -1 --format=%B "$(g merge-base mine upstream)" | awk '/^Upstream-Rev: /{ print $2 }'; }
 
 # The installer revision msl has last seen for a skills-cli skill. Every revision is
 # acknowledged when seen, even one that changed nothing msl tracks (only a dotfile),
@@ -315,7 +431,7 @@ see_rev() { [ -z "${1:-}" ] || g config msl.seenrev "$1"; }
 
 # The revision the skill's source reports right now (empty if unknown).
 current_rev() { # name
-  [ "$(meta_get "$1" kind)" != skills-cli ] || lock_info "$1" rev
+  [ "$(meta_get "$1" kind)" != skills-cli ] || lock_info "$(skill_name "$1")" rev
 }
 
 version_at() { g tag --points-at "$1" 2>/dev/null | grep -E '^v[0-9]+$' | sort -t v -k2 -n | tail -n 1 || true; }
@@ -394,6 +510,7 @@ checkout_mine() {
 tag_version() { # name v
   g tag "$2" || return 1
   checkout_mine "$1"
+  queue_hook version "$1" "$2"
   printf '%s\n' "$2"
 }
 
@@ -615,13 +732,22 @@ EOF
   [ -z "$out" ] || printf '\n%s      If you added it, also remove the line mentioning meta-skill-feedback from your agent rules (Cursor User Rules, ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md).\n' "$out"
 }
 
+# The key a folder is tracked under (empty if it isn't). $1: folder, $2: managed_folders output.
+tracked_as() {
+  printf '%s\n' "$2" | awk -F '\t' -v d="$1" '$1 == d { print $2; exit }'
+}
+
 list_installed() {
-  local found=0 new=0 name path mark rows=""
+  local found=0 new=0 name path mark rows="" tracked key
+  tracked="$(managed_folders)"
   while IFS="$TAB" read -r name path; do
     [ -n "$name" ] || continue
-    if own_skill "$name" && ! is_managed "$name"; then continue; fi
+    key="$(tracked_as "$path" "$tracked")"
+    if own_skill "$name" && [ -z "$key" ]; then continue; fi
     found=$((found + 1))
-    if is_managed "$name"; then mark="managed"; else mark="new"; new=$((new + 1)); fi
+    if [ -n "$key" ]; then
+      mark="managed"; [ "$key" = "$name" ] || name="$name (as $key)"
+    else mark="new"; new=$((new + 1)); fi
     rows="$rows$(printf '%-8s %-28s %s' "$mark" "$name" "$(tilde "$path")")
 "
   done <<EOF
@@ -638,10 +764,11 @@ EOF
 }
 
 cmd_add() {
-  local target="" kind="" url="" spath="" rev="" name="" dir="" primary="" first="" found agents here real p phys links="" notes=""
+  local target="" kind="" url="" spath="" rev="" name="" key="" dir="" primary="" first="" found agents here real p phys links="" notes=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --kind) kind="${2:?--kind needs a value}"; shift ;;
+      --as) key="${2:?--as needs a name}"; shift ;;
       -*) die "add: unknown option $1" ;;
       *) target="$1" ;;
     esac
@@ -657,7 +784,14 @@ cmd_add() {
     name="$target"
   fi
   case "$name" in */*|.*|'') die "invalid skill name '$name'" ;; esac
-  is_managed "$name" && die "'$name' is already managed (msl status $name)"
+  [ -n "$key" ] || key="$name"
+  case "$key" in */*|.*|''|*[!A-Za-z0-9._-]*) die "invalid name '$key': use letters, digits, '.', '-' and '_'" ;; esac
+  if is_managed "$key"; then
+    if [ -n "$dir" ] && [ "$(abspath "$(meta_path "$key")" || true)" != "$dir" ]; then
+      die "'$key' is already tracked, from $(tilde "$(meta_path "$key")"). To track this one too, give it its own name here: msl add $(tilde "$dir") --as <name>"
+    fi
+    die "'$key' is already managed (msl status $key)"
+  fi
 
   # Its one real folder: the path given, else the one in ~/.agents/skills (which Cursor
   # and Codex read directly), else the first real folder found. Paths are compared by
@@ -693,7 +827,7 @@ EOF
       notes="${notes}note: $(tilde "$p") is a separate copy of it. So that one edit reaches every tool, link it to the folder above (the copy is set aside, not deleted): msl link $name$NL"
     else
       notes="${notes}note: $(tilde "$p") is a different skill with the same name; it is not managed and will not be touched.$NL"
-      notes="${notes}      To manage that one instead: msl remove $name, then msl add $(tilde "$p")$NL"
+      notes="${notes}      To track that one too, under its own name: msl add $(tilde "$p") --as <name>$NL"
     fi
   done <<EOF
 $found
@@ -711,12 +845,13 @@ EOF
     *) die "kind must be local or skills-cli" ;;
   esac
 
-  mkdir -p "$(skill_dir "$name")/feedback"
-  set -- "$name" "$kind" "$url" "$spath" "$(today)" "$primary"
+  mkdir -p "$(skill_dir "$key")/feedback"
+  set -- "$key" "$kind" "$url" "$spath" "$(today)" "$primary" "$name"
   while IFS= read -r p; do [ -z "$p" ] || set -- "$@" "$p"; done <<EOF
 $links
 EOF
   write_meta "$@"
+  name="$key"
   GD="$(skill_dir "$name")/git"
   PRIMARY="$primary"
   git init -q --bare "$GD"
@@ -808,7 +943,13 @@ EOF
 }
 
 cmd_status() {
-  local name state ver lives links unmanaged=0 rows=0 notes=""
+  local name state ver lives links unmanaged=0 rows=0 notes="" json=0 tracked path one=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --json) json=1 ;; -*) die "status: unknown option $1" ;; *) one="$1" ;; esac
+    shift
+  done
+  [ -z "$one" ] || set -- "$one"
+  if [ "$json" = 1 ]; then status_json "$@"; return 0; fi
   if [ $# -gt 0 ]; then
     is_managed "$1" || { printf "'%s' is not managed; add it with: msl add %s\n" "$1" "$1"; return 1; }
   fi
@@ -833,9 +974,10 @@ cmd_status() {
   notes="$(printf '%s' "$notes" | grep -v '^$' || true)"
   [ -z "$notes" ] || printf '\n%s\n' "$notes"
   if [ $# -eq 0 ]; then
-    while IFS="$TAB" read -r name _; do
+    tracked="$(managed_folders)"
+    while IFS="$TAB" read -r name path; do
       if [ -z "$name" ] || own_skill "$name"; then continue; fi
-      is_managed "$name" || unmanaged=$((unmanaged + 1))
+      [ -n "$(tracked_as "$path" "$tracked")" ] || unmanaged=$((unmanaged + 1))
     done <<EOF
 $(all_skills)
 EOF
@@ -843,6 +985,23 @@ EOF
     leftover_notes
   fi
   return 0
+}
+
+status_json() { # [name]
+  local name state edits ver
+  json_head; printf '"skills":'
+  for name in $(managed_names | tr '\n' ' '); do
+    [ $# -eq 0 ] || [ "$1" = "$name" ] || continue
+    use_skill "$name"
+    state="$(skill_state "$name")"
+    edits=0; [ "$state" != changed ] || { autosave; edits=1; }
+    ver="$(current_version)"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$(skill_name "$name")" "$(meta_get "$name" kind)" \
+      "$ver" "$edits" "$state" "$(count_open "$name")" "$PRIMARY" "$(meta_links "$name" | tr '\n' '\037')" \
+      "$(meta_get "$name" source_url)" "$(meta_get "$name" source_path)" "$(if has_upstream; then base_rev; fi)" \
+      "$([ -d "$(merge_dir "$name")" ] && echo 1 || echo 0)"
+  done | tsv_json key skill kind version live_edits:b state open:n path links:l source_url source_path base update_pending:b
+  printf '}\n'
 }
 
 cmd_path() { use_skill "${1:?usage: msl path <name>}"; printf '%s\n' "$PRIMARY"; }
@@ -859,7 +1018,7 @@ cmd_feedback() {
 }
 
 feedback_add() {
-  local name="${1:-}" title="" severity="P2" tool="" about="" session="" ver id file body src dest tracked=""
+  local name="${1:-}" title="" severity="P2" tool="" about="" session="" ver id file body src dest tracked="" extra="" k val base=""
   [ -n "$name" ] || die "usage: msl feedback add <name> -t <title> [--severity P0|P1|P2|P3|nit] [--tool T] [--version vN] [--session FILE|none] < body"
   shift
   while [ $# -gt 0 ]; do
@@ -869,6 +1028,15 @@ feedback_add() {
       --tool) tool="${2:?}"; shift ;;
       --version) about="${2:?}"; shift ;;
       --session) session="${2:?}"; shift ;;
+      --field)
+        k="${2%%=*}"; val="${2#*=}"
+        case "${2:?}" in *=*) ;; *) die "--field takes key=value" ;; esac
+        case "$k" in ''|*[!a-z0-9_]*|[0-9_]*) die "--field key '$k': use lowercase letters, digits and '_', starting with a letter" ;; esac
+        case "$k" in
+          id|skill|title|version|at|tool|session|severity|status|fixed_in|base|problem|change|reported)
+            die "--field can't set '$k': msl sets that field itself" ;;
+        esac
+        extra="$extra$k: $(printf '%s' "$val" | tr '\n\r' '  ')$NL"; shift ;;
       *) die "feedback add: unknown option $1" ;;
     esac
     shift
@@ -914,6 +1082,8 @@ feedback_add() {
     fi
   fi
 
+  # Which published version the skill was based on, so a report can say so.
+  if has_upstream; then base="$(base_rev)"; fi
   mkdir -p "$(skill_dir "$name")/feedback"
   id="$(printf 'fb-%s-%03d' "$(ws_id)" "$(next_fb_seq)")"
   file="$(skill_dir "$name")/feedback/$id.md"
@@ -922,6 +1092,8 @@ feedback_add() {
     printf 'id: %s\nskill: %s\ntitle: %s\nversion: %s\nat: %s\ntool: %s\n' "$id" "$name" "$title" "$ver" "$(now)" "$tool"
     [ -z "$session" ] || printf 'session: %s\n' "$session"
     printf 'severity: %s\nstatus: open\n' "$severity"
+    [ -z "$base" ] || printf 'base: %s\n' "$base"
+    printf '%s' "$extra"
     printf -- '---\n%s\n' "$body"
   } > "$file"
   printf '%s logged for %s (%s)\n' "$id" "$name" "$ver"
@@ -931,23 +1103,43 @@ feedback_add() {
   else
     printf 'no conversation copied (only one msl can identify: Claude Code, or --session FILE); the entry text is the record\n'
   fi
+  queue_hook feedback "$name" "$id"
 }
 
-feedback_list() {
-  local name="${1:-}" all=0 f shown=0
-  [ -n "$name" ] || die "usage: msl feedback list <name> [--all]"
-  [ "${2:-}" != "--all" ] || all=1
-  require_managed "$name"
+feedback_list() { # [name] [--all] [--json]
+  local name="" all=0 json=0 f shown=0 names n files=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --all) all=1 ;; --json) json=1 ;; -*) die "feedback list: unknown option $1" ;; *) name="$1" ;; esac
+    shift
+  done
+  if [ -n "$name" ]; then require_managed "$name"; names="$name"; else names="$(managed_names | tr '\n' ' ')"; fi
+  for n in $names; do
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      [ "$all" = 1 ] || [ "$(field "$f" status)" = open ] || continue
+      files="$files$f$NL"
+    done <<EOF
+$(feedback_files "$n")
+EOF
+  done
+  if [ "$json" = 1 ]; then
+    json_head; printf '"feedback":['
+    if [ -n "$files" ]; then
+      # One awk over every file, whatever their number; paths may contain spaces.
+      printf '%s' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    fi
+    printf ']}\n'
+    return 0
+  fi
   while IFS= read -r f; do
     [ -n "$f" ] || continue
-    [ "$all" = 1 ] || [ "$(field "$f" status)" = open ] || continue
     [ "$shown" = 0 ] || printf '\n'
     cat "$f"
     shown=$((shown + 1))
   done <<EOF
-$(feedback_files "$name")
+$files
 EOF
-  [ "$shown" -gt 0 ] || printf '(no %sfeedback for %s)\n' "$([ "$all" = 1 ] || echo 'open ')" "$name"
+  [ "$shown" -gt 0 ] || printf '(no %sfeedback%s)\n' "$([ "$all" = 1 ] || echo 'open ')" "${name:+ for $name}"
 }
 
 feedback_mark() {
@@ -1083,12 +1275,15 @@ cmd_restore() {
 }
 
 cmd_history() {
-  local name="${1:-}" dirty="" logs
-  [ -n "$name" ] || die "usage: msl history <name>"
+  local name="${1:-}" dirty="" logs json=0
+  [ -n "$name" ] || die "usage: msl history <name> [--json]"
+  [ "${2:-}" != --json ] || json=1
   use_skill "$name"
   [ ! -d "$PRIMARY" ] || ! is_dirty || dirty=" (+ live edits)"
-  printf '%s  (%s%s)\n\n' "$name" "$(meta_get "$name" kind)" "$(s="$(source_of "$name")"; [ -z "$s" ] || printf ', %s' "$s")"
-  printf '  %-6s %-10s %-4s %s\n' VER DATE FB CHANGE
+  if [ "$json" = 0 ]; then
+    printf '%s  (%s%s)\n\n' "$name" "$(meta_get "$name" kind)" "$(s="$(source_of "$name")"; [ -z "$s" ] || printf ', %s' "$s")"
+    printf '  %-6s %-10s %-4s %s\n' VER DATE FB CHANGE
+  fi
   # One pass over git and one over the feedback, whatever the number of versions.
   # Each log record: "<commit> TAB <date> TAB <subject> TAB <upstream rev>".
   logs="$(g log mine --first-parent --format='%x1e%H%x09%cs%x09%s%n%b' | awk '
@@ -1103,7 +1298,7 @@ cmd_history() {
     echo "=feedback"; feedback_summary "$name"
     echo "=log"; printf '%s\n' "$logs"
     echo "=mine $(g rev-parse mine)"
-  } | awk -F '\t' '
+  } | awk -F '\t' -v json="$json" '
     /^=tags$/ { part = "t"; next }
     /^=feedback$/ { part = "f"; next }
     /^=log$/ { part = "l"; next }
@@ -1120,11 +1315,16 @@ cmd_history() {
         split(rec[i], f, "\t"); v = ver[f[1]]
         if (v == "") continue
         subject = f[3]; if (index(subject, v ": ") == 1) subject = substr(subject, length(v) + 3)
+        if (json) { fx = fixes[v]; gsub(/ /, "\037", fx); print v "\t" f[2] "\t" subject "\t" (f[1] == mine ? 1 : 0) "\t" count[v] + 0 "\t" fx "\t" f[4]; continue }
         printf "%s %-6s %-10s %-4s %s%s%s\n", (f[1] == mine ? "*" : " "), v, f[2], count[v] + 0, subject,
           (fixes[v] == "" ? "" : " [fixes " fixes[v] "]"), (f[4] == "" ? "" : " [upstream " f[4] "]")
       }
-    }'
-  printf '\n* = live%s. FB = feedback logged against that version.\n' "$dirty"
+    }' | if [ "$json" = 1 ]; then
+      json_head; printf '"skill":"%s","versions":' "$name"
+      tsv_json version date change live:b feedback:n fixes:l upstream
+      printf '}\n'
+    else cat; fi
+  [ "$json" = 1 ] || printf '\n* = live%s. FB = feedback logged against that version.\n' "$dirty"
 }
 
 # Per feedback entry: "count TAB <version it was about>", plus "fix TAB <version> TAB <id>"
@@ -1306,7 +1506,7 @@ update_one() {
   if [ "$fetch" = 1 ] && [ "$state" = clean ]; then
     command -v npx >/dev/null 2>&1 || die "npx not found; install Node.js, or update with the skills CLI yourself and rerun with --no-fetch"
     printf 'fetching the latest %s with the skills CLI...\n' "$name"
-    DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 npx -y skills update "$name" -g -y >/dev/null 2>&1 \
+    DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 npx -y skills update "$(skill_name "$name")" -g -y >/dev/null 2>&1 \
       || warn "skills CLI update reported a problem; continuing with what is on disk"
     use_skill "$name"
     state="$(skill_state "$name")"
