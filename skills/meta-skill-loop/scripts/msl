@@ -225,7 +225,19 @@ lock_workspace() {
   mkdir -p "$MSL_HOME"
   until mkdir "$d" 2>/dev/null; do
     pid="$(cat "$d/pid" 2>/dev/null || true)"
-    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then rm -rf "$d"; continue; fi
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+      # The holder is gone without cleaning up. Take its lock over, but only if the lock
+      # is still that holder's: by now it may have been released and taken by someone
+      # else. Claiming the pid file is atomic (one waiter gets it); its content says whose
+      # lock it was. A live holder's file is put straight back.
+      if mv "$d/pid" "$d/pid.$$" 2>/dev/null; then
+        if [ "$(cat "$d/pid.$$" 2>/dev/null || true)" = "$pid" ]; then
+          rm -f "$d/pid.$$" "$d/events"
+          break
+        fi
+        mv "$d/pid.$$" "$d/pid" 2>/dev/null || true
+      fi
+    fi
     n=$((n + 1))
     [ "$n" -lt 600 ] || die "another msl command has been running for a minute (pid ${pid:-?}); try again when it's done"
     sleep 0.1
