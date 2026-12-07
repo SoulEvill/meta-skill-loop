@@ -249,7 +249,7 @@ check "refine changes nothing" test "$(state_of tidy)" = clean
 echo "Leave imports alone." >> "$HOME/.cursor/skills/tidy/SKILL.md"
 has "refine with live edits says to deal with them first" "$(msl refine tidy)" "## Deal with this first"
 msl keep tidy -m "leave imports" --fixes "$rfid" >/dev/null
-has "undo with no version undoes the latest change" "$(msl undo tidy)" "v3: v2 undone for tidy"
+has "undo with no version undoes the latest change" "$(msl undo tidy)" 'v3: c1 ("leave imports") undone for tidy'
 lacks "the change is gone from the skill" "$(cat "$HOME/.cursor/skills/tidy/SKILL.md")" "Leave imports alone."
 check "undo reopens the feedback that change fixed" grep -q '^status: open$' "$HOME/.meta-skill-loop/skills/tidy/feedback/$rfid.md"
 sed 's/^# tidy$/# Tidy (A)/' "$HOME/.cursor/skills/tidy/SKILL.md" > "$HOME/x" && mv "$HOME/x" "$HOME/.cursor/skills/tidy/SKILL.md"; msl keep tidy -m "retitle A" >/dev/null
@@ -291,7 +291,7 @@ has "and covers every skill" "$out" '"skill":"grill-me"'
 has "feedback list with no name lists every skill's open entries" "$(msl feedback list)" "skill: jsn"
 out="$(msl status --json)"
 check "status --json is valid JSON" json_ok <<<"$out"
-has "status --json has the state" "$out" '"skill":"jsn","name":"jsn","kind":"local","version":"v1","live_edits":false,"state":"clean","open":1'
+has "status --json has the state" "$out" '"skill":"jsn","installed_as":"jsn","kind":"local","version":"v1","live_edits":false,"state":"clean","open":1'
 check "status --json for one skill is valid JSON" json_ok <<<"$(msl status jsn --json)"
 echo "More." >> "$HOME/.cursor/skills/jsn/SKILL.md"; msl keep jsn -m 'second "version"' --fixes "$jid" >/dev/null
 out="$(msl history jsn --json)"
@@ -410,7 +410,7 @@ lacks "keeping one never overwrites the other" "$(cat "$HOME/team/.cursor/skills
 has "the second one is offered its own name" "$out" "msl add ~/team/.cursor/skills/pr-review --as <name>"
 has "adding it by path without a name says how" "$(msl add "$HOME/team/.cursor/skills/pr-review" 2>&1 || true)" "give it its own name here"
 has "--as tracks a second skill with the same name" "$(msl add "$HOME/team/.cursor/skills/pr-review" --as team-pr-review)" "added team-pr-review (local) as v1"
-check "its record keeps the name it is installed under" grep -q '^skill: pr-review$' "$HOME/.meta-skill-loop/skills/team-pr-review/skill.yaml"
+check "its record keeps the name it is installed under" grep -q '^installed_as: pr-review$' "$HOME/.meta-skill-loop/skills/team-pr-review/skill.yaml"
 has "both are tracked, each from its own folder" "$(msl status team-pr-review)" "/team/.cursor/skills/pr-review"
 has "add lists it under the name it is tracked as" "$(cd "$HOME/team" && msl add)" "tracked  pr-review (as team-pr-review)"
 echo x | msl feedback add team-pr-review -t "team one" >/dev/null
@@ -640,7 +640,7 @@ check "sent needs to know what was sent" fails msl share shr --sent https://gith
 out="$(msl share shr --sent https://github.com/acme/skills/pull/7 --changes c1 --feedback "$sfb")"
 has "a sent change is recorded as offered" "$out" "c1 offered: https://github.com/acme/skills/pull/7"
 has "a sent report is recorded on the entry" "$out" "$sfb reported: https://github.com/acme/skills/pull/7"
-check "the entry carries where it was reported" grep -q '^reported: https://github.com/acme/skills/pull/7$' "$HOME/.meta-skill-loop/skills/shr/feedback/$sfb.md"
+check "the entry carries where it was reported" grep -q '^sent_to: https://github.com/acme/skills/pull/7$' "$HOME/.meta-skill-loop/skills/shr/feedback/$sfb.md"
 out="$(msl share shr)"
 has "share then lists it as offered" "$out" "c1   no tables  https://github.com/acme/skills/pull/7"
 has "and has nothing new" "$out" "Nothing new to share"
@@ -710,17 +710,50 @@ has "plugin skills are listed" "$(msl add)" "plug "
 out="$(echo "It did the wrong thing." | msl feedback add plug -t "Wrong thing")"
 has "feedback on a plugin skill starts tracking it" "$out" "now tracking plug (plugin, from https://github.com/acme/toolkit.git) as v1"
 has "and says what a plugin skill is" "$out" "it belongs to the plugin mkt/toolkit"
-echo "My tweak." >> "$pc/1.0.0/skills/plug/SKILL.md"
-has "a change inside a plugin is not kept" "$(msl keep plug -m tweak 2>&1 || true)" "would not last"
-msl discard plug >/dev/null
+has "and how to change it for yourself" "$out" "msl add ~/.claude/skills/plug --as plug-mine"
+echo "Refreshed in place." >> "$pc/1.0.0/skills/plug/SKILL.md"
+out="$(msl keep plug -m tweak 2>&1 || true)"
+has "a change inside a plugin is not kept" "$out" "would not last"
+has "and the way out names the copy to track" "$out" "msl add ~/.claude/skills/plug --as plug-mine"
+has "what is in a plugin's folder is the plugin's" "$(state_of plug)" "upstream"
+has "msl never writes into a plugin's folder: no discard" "$(msl discard plug 2>&1 || true)" "never writes into a plugin's folder"
+has "content that changed in place is recorded as published" "$(msl update plug)" "plug updated to upstream 1.0.0"
+has "the plugin's text was left as it was" "$(cat "$pc/1.0.0/skills/plug/SKILL.md")" "Refreshed in place."
 has "share points at the plugin's source" "$(msl share plug)" "source: https://github.com/acme/toolkit.git"
+# A copy of it made to change it is a skill of its own, and the plugin's folder is never linked away.
+cp -R "$pc/1.0.0/skills/plug" "$HOME/.claude/skills/plug"
+out="$(msl add "$HOME/.claude/skills/plug" --as plug-mine)"
+has "the copy is tracked under its own name" "$out" "added plug-mine (local) as v1"
+lacks "and the plugin's folder is not taken for a copy of it" "$out" "msl link"
+lacks "status offers no link either" "$(msl status)" "msl link plug"
+msl link plug-mine >/dev/null; msl link plug >/dev/null
+check "the plugin's folder is still a folder" test ! -L "$pc/1.0.0/skills/plug"
+check "and so is the copy" test ! -L "$HOME/.claude/skills/plug"
 skill "$pc/1.1.0/skills/plug" plug "Plugin two."
 touch -t 202001010000 "$pc/1.0.0"
-has "a new plugin version is noticed" "$(msl status plug)" "its plugin was updated to 1.1.0"
+has "a new plugin version is noticed" "$(msl status plug)" "its plugin changed it (now 1.1.0)"
 has "the skill is followed to its new folder" "$(msl path plug)" "/toolkit/1.1.0/skills/plug"
 has "and update records it" "$(msl update plug)" "plug updated to upstream 1.1.0"
 has "the plugin's folder holds the plugin's text" "$(cat "$pc/1.1.0/skills/plug/SKILL.md")" "Plugin two."
 has "feedback survives the plugin update" "$(msl feedback list plug)" "Wrong thing"
+has "going back would mean writing the plugin's folder: refused" "$(msl undo plug 2>&1 || true)" "never writes into a plugin's folder"
+has "the newer text is untouched" "$(cat "$pc/1.1.0/skills/plug/SKILL.md")" "Plugin two."
+# The current version is the highest one, whatever was touched last; one Claude Code set aside doesn't count.
+skill "$pc/1.10.0/skills/plug" plug "Plugin ten."
+touch "$pc/1.1.0/later-file"
+has "versions are compared as versions (1.10 after 1.1)" "$(msl path plug)" "/toolkit/1.10.0/skills/plug"
+msl update plug >/dev/null
+touch "$pc/1.10.0/.orphaned_at"
+has "a version set aside is not the current one" "$(msl path plug)" "/toolkit/1.1.0/skills/plug"
+rm "$pc/1.10.0/.orphaned_at"
+mkdir -p "$pc/2.0.0/skills/other"; skill "$pc/2.0.0/skills/other" other "Another skill."
+has "a plugin version without the skill is said" "$(msl status plug)" "the current version of its plugin (2.0.0) no longer has this skill"
+rm -rf "$pc/2.0.0"
+if command -v node >/dev/null 2>&1; then
+  printf '{"version":2,"plugins":{"toolkit@mkt":[{"scope":"user","installPath":"%s","version":"1.1.0"}]}}' "$pc/1.1.0" > "$HOME/.claude/plugins/installed_plugins.json"
+  has "what Claude Code says is installed wins" "$(msl path plug)" "/toolkit/1.1.0/skills/plug"
+  rm "$HOME/.claude/plugins/installed_plugins.json"
+fi
 
 echo "doing more unasked: notice, propose, try"
 au="$HOME/.cursor/skills/aut"
@@ -1196,6 +1229,153 @@ has "update-all skips a skill with live edits and says why" "$out" "shared: skip
 has "and reports it in its exit status" "$rc" "1"
 has "the edits are still there" "$(cat "$HOME/.agents/skills/shared/SKILL.md")" "Not kept yet."
 msl discard shared >/dev/null
+
+echo "review round 4"
+gc() { git -c user.name=t -c user.email=t@t "$@"; }
+# A user-level skill and a project's install of the same skill are two installs: never linked.
+skill "$HOME/.agents/skills/twoscope" twoscope "Same text."
+pj="$HOME/projs"; mkdir -p "$pj" && git -C "$pj" init -q
+skill "$pj/.agents/skills/twoscope" twoscope "Same text."
+out="$(cd "$pj" && msl add "$HOME/.agents/skills/twoscope")"
+has "a project's install of the same skill is left alone" "$out" "installed on its own"
+lacks "and no link is offered" "$out" "msl link"
+( cd "$pj" && msl link twoscope >/dev/null )
+check "the project's folder is still a folder" test ! -L "$pj/.agents/skills/twoscope"
+lacks "status does not call it a copy" "$(cd "$pj" && msl status twoscope)" "separate copy"
+
+# A second msl source: fetch first, record after; your version keeps its base.
+r4="$HOME/r4repo"; mkdir -p "$r4/skills/top" && git -C "$r4" init -q
+r4body() { printf -- '---\nname: top\ndescription: test skill top\n---\n\n# top\n\n%s\n\n## Steps\n\nStep one.\n\n## Output\n\nPlain.\n%s' "$2" "${3:-}" > "$1/SKILL.md"; }
+r4body "$r4/skills/top" "Rule one."
+gc -C "$r4" add -A && gc -C "$r4" commit -qm one
+top="$HOME/.claude/skills/top"; mkdir -p "$top"; r4body "$top" "Rule one."
+msl add top >/dev/null
+check "a source that can't be read is refused" fails msl source top "$HOME/no such repo" --path sub/dir --ref nope
+lacks "and nothing about it was recorded" "$(cat "$HOME/.meta-skill-loop/skills/top/skill.yaml")" "source_"
+has "the skill is still your own" "$(cat "$HOME/.meta-skill-loop/skills/top/skill.yaml")" "kind: local"
+check "a path with a backslash is refused" fails msl source top "$r4" --path 'a\nb'
+check "a path that leaves the repository is refused" fails msl source top "$r4" --path ../elsewhere
+check "a ref that is an option is refused" fails msl source top "$r4" --ref --upload-pack=x
+msl source top "$r4" --path skills/top >/dev/null
+r4body "$top" "Rule one." "Mine.
+"; msl keep top -m "mine" --why "needed" >/dev/null
+has "the same source again changes nothing" "$(msl source top "$r4" --path skills/top)" "top already follows"
+r4body "$r4/skills/top" "Rule one, fixed."
+gc -C "$r4" add -A && gc -C "$r4" commit -qm two
+r4b="$HOME/r4moved"; git clone -q "$r4" "$r4b"
+out="$(msl source top "$r4b" --path skills/top)"
+has "a new source is recorded" "$out" "top now follows $r4b (skills/top)"
+has "and what it publishes is left for update" "$out" "is not in your version yet"
+lacks "your version is not re-based without the text" "$(msl update top --check)" "up to date"
+out="$(msl update top)"
+has "update then replays your change on it" "$out" "top now runs upstream"
+out="$(cat "$top/SKILL.md")"
+if grep -qF "Rule one, fixed." <<<"$out" && grep -qF "Mine." <<<"$out"; then ok "the result has the fix and your change"; else bad "the result has the fix and your change" "$out"; fi
+# What the copy differs in is named, file by file.
+mkdir -p "$HOME/.claude/skills/top2"; r4body "$HOME/.claude/skills/top2" "Rule one, fixed."
+echo "extra" > "$HOME/.claude/skills/top2/mine.md"
+echo "theirs" > "$r4/skills/top/theirs.md"; gc -C "$r4" add -A && gc -C "$r4" commit -qm three
+msl add "$HOME/.claude/skills/top2" --as top2 >/dev/null
+out="$(msl source top2 "$r4" --path skills/top)"
+has "a file only in your copy is named" "$out" "mine.md (only in your copy)"
+has "a file your copy lacks counts as removed by you" "$out" "theirs.md (not in your copy: counts as removed by you)"
+
+# Giving a change up during an update leaves nothing of it in the result.
+r4body "$top" "Rule one, my way." "Mine.
+"; msl keep top -m "my way" --why "prefer mine" >/dev/null
+r4body "$r4/skills/top" "Rule one, rewritten."
+gc -C "$r4" add -A && gc -C "$r4" commit -qm four
+msl source top "$r4" --path skills/top >/dev/null
+out="$(msl update top --no-fetch 2>&1 || true)"
+has "the change that does not fit stops the update" "$out" "does not fit the new text"
+echo "left over" > "$HOME/.meta-skill-loop/skills/top/merge/helper.md"
+msl update top --skip >/dev/null 2>&1 || true
+check "a file made while giving up does not wait in the result" test ! -f "$HOME/.meta-skill-loop/skills/top/merge/helper.md"
+msl update top --apply >/dev/null 2>&1 || true
+check "nor reach the skill" test ! -f "$top/helper.md"
+has "the update went through without the change given up" "$(cat "$top/SKILL.md")" "Rule one, rewritten."
+
+# A trial only rewords text files that are already there.
+tr4="$HOME/.cursor/skills/tr4"
+skill "$tr4" tr4 "Answer."; echo "guide" > "$tr4/guide.md"; mkdir -p "$tr4/scripts"; echo "echo hi" > "$tr4/scripts/run.sh"
+msl add tr4 >/dev/null; msl auto tr4 try >/dev/null
+mv "$tr4/SKILL.md" "$tr4/OLD.md"
+has "a trial may not move the skill file away" "$(msl keep tr4 -m x --why x --trial 2>&1 || true)" "already there"
+mv "$tr4/OLD.md" "$tr4/SKILL.md"
+mv "$tr4/scripts/run.sh" "$tr4/scripts/run.md"
+has "nor turn a script into a text file" "$(msl keep tr4 -m x --why x --trial 2>&1 || true)" "already there"
+mv "$tr4/scripts/run.md" "$tr4/scripts/run.sh"
+rm "$tr4/guide.md"
+has "nor delete a file" "$(msl keep tr4 -m x --why x --trial 2>&1 || true)" "already there"
+echo "guide" > "$tr4/guide.md"
+# A complaint about a trial: the entry is logged even when the trial can't be undone alone.
+t1="$(echo x | msl feedback add tr4 -t "Too terse" --severity P1 | awk 'NR == 1 { print $1 }')"
+out="$(echo x | msl feedback add tr4 -t "Still terse" --severity P1)"
+has "at try, an urgent entry says a trial may be made" "$out" "keep it on trial"
+printf -- '---\nname: tr4\ndescription: test skill tr4\n---\n\n# tr4\nAnswer fully.\n' > "$tr4/SKILL.md"
+msl keep tr4 -m "answer fully" --why "too terse" --fixes "$t1" --trial >/dev/null
+out="$(echo x | msl feedback add tr4 -t "Third" --severity P1)"
+has "while one is on trial, no second trial is suggested" "$out" "is still on trial: one at a time"
+lacks "the note asks for a draft instead" "$out" "keep it on trial"
+printf -- '---\nname: tr4\ndescription: test skill tr4\n---\n\n# tr4\nAnswer fully, with sources.\n' > "$tr4/SKILL.md"
+msl confirm tr4 c1 >/dev/null 2>&1 || true
+msl keep tr4 -m "with sources" --why "wanted" >/dev/null
+has "a kept change is undone by name, with its title" "$(msl undo tr4)" 'c2 ("with sources") undone for tr4'
+printf -- '---\nname: tr4\ndescription: test skill tr4\n---\n\n# tr4\nAnswer fully, briefly.\n' > "$tr4/SKILL.md"
+msl keep tr4 -m "briefly" --why "wanted" --trial >/dev/null
+printf -- '---\nname: tr4\ndescription: test skill tr4\n---\n\n# tr4\nAnswer fully, briefly, kindly.\n' > "$tr4/SKILL.md"
+msl keep tr4 -m "kindly" --why "wanted" >/dev/null
+out="$(echo x | msl feedback add tr4 -t "Too brief" --change c3; echo "exit $?")"
+has "a trial that can't be undone alone: the entry is still logged" "$out" "logged for tr4"
+has "with the one way on" "$out" "could not be taken back on its own"
+has "and the command succeeds" "$out" "exit 0"
+has "the skill is as it was" "$(cat "$tr4/SKILL.md")" "Answer fully, briefly, kindly."
+check "the entry exists once" test "$(msl feedback list tr4 | grep -c 'title: Too brief')" = 1
+msl undo tr4 >/dev/null
+out="$(echo x | msl feedback add tr4 -t "Too brief again" --change c3)"
+has "a trial taken back by a complaint is not retried unasked" "$out" "was just taken back: don't try again unasked"
+
+# Share for a skill of your own.
+skill "$HOME/.cursor/skills/ownsk" 'ownsk' "Mine entirely."
+msl add ownsk >/dev/null; echo "More." >> "$HOME/.cursor/skills/ownsk/SKILL.md"; msl keep ownsk -m "more" --why "needed" >/dev/null
+out="$(msl share ownsk --json)"
+check "share --json is JSON for an own skill too" json_ok <<<"$out"
+has "with its changes" "$out" '"changes":[{'
+has "sending from an own skill is refused, not silently dropped" "$(msl share ownsk --sent https://example.com/1 --changes c1 2>&1 || true)" "there is no author to send to"
+has "a patch of a change is still available" "$(msl share ownsk --patch c1)" "+More."
+printf -- '---\nname: say "hi"\ndescription: quoted name\n---\n\n# q\nText.\n' > "$HOME/quoted.md"
+mkdir -p "$HOME/.cursor/skills/quoted"; cp "$HOME/quoted.md" "$HOME/.cursor/skills/quoted/SKILL.md"
+printf '{"version":3,"skills":{"say \\"hi\\"":{"source":"acme/skills","sourceUrl":"https://github.com/acme/skills.git","skillPath":"skills/q/SKILL.md","skillFolderHash":"q1q1q1q1q1q1"}}}' > "$HOME/.agents/.skill-lock.json"
+msl add "$HOME/.cursor/skills/quoted" --as quoted --kind skills-cli >/dev/null
+out="$(msl share quoted --json)"
+check "a skill name with quotes keeps share --json valid" json_ok <<<"$out"
+has "and the line a report ends with is in it" "$out" '"report_line":"<!-- meta-skill-loop report'
+# Sent twice: the earlier address is said.
+out="$(msl share shr --sent https://example.com/second --feedback "$sfb" 2>&1 || true)"
+has "sending again says where it had gone" "$out" "(was: https://github.com/acme/skills/pull/7)"
+
+# JSON for other tools: fixes is a list, per-base commits stay out.
+out="$(msl changes top --json)"
+check "changes --json is valid" json_ok <<<"$out"
+has "fixes is a list" "$(msl changes tr4 --json)" '"fixes":["'
+lacks "per-base commits are not in the JSON" "$out" '"commit.'
+has "status --json says when a newer upstream is recorded" "$(msl status top --json)" '"behind":'
+
+# Messages that name the one next step.
+echo "Live." >> "$HOME/.cursor/skills/ownsk/SKILL.md"
+has "undo with live edits says what to do with them" "$(msl undo ownsk c1 2>&1 || true)" "First keep them"
+msl discard ownsk >/dev/null
+has "a mistyped level is not taken for a skill" "$(msl auto tyr 2>&1 || true)" "neither a level"
+msl auto ownsk notice >/dev/null
+echo x | msl feedback add ownsk -t "Bad" --severity P1 >/dev/null
+lacks "refine does not send the reader back to refine" "$(msl refine ownsk | sed -n '/Deal with this first/,/^## /p')" "msl refine ownsk"
+bs="$(echo x | msl feedback add ownsk -t 'path C:\new\table' --field 'x_note=a\tb' | awk 'NR == 1 { print $1 }')"
+bsf="$HOME/.meta-skill-loop/skills/ownsk/feedback/$bs.md"
+check "a backslash in a title is kept as typed" grep -qF 'title: path C:\new\table' "$bsf"
+msl feedback mark "$bs" declined >/dev/null
+check "and survives a later change to the entry" grep -qF 'x_note: a\tb' "$bsf"
+check "with the entry closed" grep -q '^status: declined$' "$bsf"
+check "skill.yaml stays readable by others" test -n "$(find "$HOME/.meta-skill-loop/skills/ownsk/skill.yaml" -perm -044)"
 
 echo "remove"
 skill "$HOME/.agents/skills/tmp-skill" tmp-skill

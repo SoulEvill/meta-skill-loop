@@ -39,12 +39,12 @@ Plain `key: value` lines; `links:` is a list and comes last.
 
 | Field | Meaning |
 |---|---|
-| `name` | the skill's name here (same as the folder) |
-| `skill` | the name it is installed under, when that differs |
+| `name` | the skill's name here: the `<skill>` above |
+| `installed_as` | the name it is installed under, when that differs |
 | `kind` | `local` (your own), `skills-cli` (installed by the `skills` CLI), `git` (a folder in a git repository, set with `msl source`), `plugin` (comes with a Claude Code plugin) |
 | `source_url`, `source_path`, `source_ref` | the repository it comes from, the folder in it, and a branch or tag if one was named |
-| `lock` | for `skills-cli` skills installed in a project: that project's `skills-lock.json` |
-| `plugin`, `plugin_path` | for `plugin` skills: `<marketplace>/<plugin>`, and the folder inside a plugin version |
+| `lock` | for `skills-cli` skills installed in a project: that project's `skills-lock.json`. Absent: the user's own lock, `~/.agents/.skill-lock.json` |
+| `plugin`, `plugin_path` | for `plugin` skills: `<marketplace>/<plugin>`, and the folder inside a plugin version. msl reads a plugin's folder and never writes there |
 | `path` | the one real folder the skill is loaded from |
 | `links` | other tool folders that load it |
 | `auto` | `off`, `notice`, `propose` or `try`, when set for this skill |
@@ -69,7 +69,7 @@ All three are Markdown files with a header of `key: value` lines between two `--
 | `problem` | the problem it belongs to (`p2`) |
 | `change` | the change it complains about (`c3`) |
 | `from` | the address of the report it was taken from (logged once per address) |
-| `reported` | the address it was reported to |
+| `sent_to` | the address it was reported to (the latest, if it was sent more than once) |
 | `session` | a private copy of the conversation |
 
 The text is free. The shipped loop uses the sections `Asked`, `Observed`, `Expected`, `User said`, `Evidence`, `Conversation`; an evaluation can be built from `asked`, `observed` and `expected` in `sections`.
@@ -84,14 +84,15 @@ One per change kept with `msl keep`. The text is the reason: the behavior wanted
 |---|---|
 | `id`, `skill`, `title`, `at` | `c<n>`, numbered per skill |
 | `version` | the version that made it |
-| `status` | part of your version: `local`, `trial` (kept unasked, undone by a complaint that names it), `offered` (sent to the author; see `url`). Not part of it any more: `adopted` (the published version has it; `adopted_in`), `undone`, `folded` (carried inside a later change; `folded_into`) |
-| `was`, `ended` | the status before it ended, and the version that ended it |
-| `fixes` | the feedback it fixed (comma-separated; `none` for a change that fixed nothing) |
+| `status` | part of your version: `local`, `trial` (kept unasked, undone by a complaint that names it), `offered` (sent to the author; see `sent_to`). Not part of it any more: `adopted` (the published version has it; `adopted_in` is that published revision), `undone`, `folded` (carried inside a later change; `folded_into`) |
+| `was`, `ended` | the status before it ended, and the version (`vN`) that ended it |
+| `fixes` | the feedback it fixed: comma-separated in the file (`none` for a change that fixed nothing), a list in JSON |
 | `commit` | the commit that applies this change on the published version your skill is built on now |
-| `commit.<rev>` | the commit that applied it on an earlier published version, kept so that going back finds it |
-| `url` | where it was offered |
+| `sent_to` | where it was offered (the latest address) |
 
-JSON adds `outcome`: `held` (no complaint since), `regressed` (an open entry names it, or reopens a problem it fixed), `trial`, `undone`, `adopted`, `folded`; and `outcome_detail`, a sentence.
+Lines named `commit.<revision>` are msl's bookkeeping for going back across updates; they are not in the JSON, and not part of this contract.
+
+`status` is what msl stores; JSON adds what it works out from the rest of the record, and that is the one to read for "how did it go": `outcome` is `held` (no complaint since), `regressed` (an open entry names it, or reopens a problem it fixed), `trial`, `undone`, `adopted` or `folded`; `outcome_detail` is a sentence.
 
 ### A problem: `problems/p<n>.md`
 
@@ -116,13 +117,13 @@ Don't commit to these branches yourself. Use `msl keep`, `msl undo`, `msl update
 
 | Command | Object |
 |---|---|
-| `msl status [skill] --json` | `skills`: a list of `skill`, `name` (as installed), `kind`, `version`, `live_edits` (bool), `state` (`clean`, `changed`, `upstream`, `missing`), `open` (number), `path`, `links` (list), `source_url`, `source_path`, `base`, `update_pending` (bool), `update_stopped_at`, `auto`, `ready` (list of reasons it is worth refining now) |
-| `msl refine <skill> --json` | `skill`, `version`, `state`, `update_pending`, `update_stopped_at`, `path`, `auto`, `ready`, and the lists `feedback` (open entries), `problems`, `changes` |
+| `msl status [skill] --json` | `skills`: a list of `skill`, `installed_as`, `kind`, `version`, `live_edits` (bool), `state` (`clean`, `changed`, `upstream`, `missing`), `open` (number), `path`, `links` (list), `source_url`, `source_path`, `base`, `behind` (bool: a newer published version is recorded and not taken), `update_pending` (bool), `update_stopped_at` (a change id, or `rest` for edits never recorded as a change; empty when not stopped), `auto`, `ready` (list of reasons it is worth refining now) |
+| `msl refine <skill> --json` | `skill`, `version`, `state`, `behind`, `update_pending`, `update_stopped_at`, `path`, `auto`, `ready`, and the lists `feedback` (open entries), `problems`, `changes` |
 | `msl feedback list [skill] [--all] --json` | `feedback`: entries (open ones, or all) |
 | `msl changes <skill> --json` | `skill`, `changes` |
 | `msl problem list <skill> --json` | `skill`, `problems` |
 | `msl history <skill> --json` | `skill`, `versions`: a list of `version`, `date`, `change`, `live` (bool), `feedback` (number logged against it), `fixes` (list), `took_upstream` |
-| `msl share <skill> --json` | `skill`, `version`, `base`, `behind` (bool: a newer published version is recorded), `report_line`, `source_url`, `source_path`, `changes` (local, trial, offered), `feedback` (open, not reported) |
+| `msl share <skill> --json` | `skill`, `version`, `base`, `behind`, `report_line` (the line a report ends with), `source_url`, `source_path`, `changes` (local, trial, offered), `feedback` (open, not sent). For a skill of your own, `base`, `report_line` and `source_url` are empty |
 
 ## Writing
 
