@@ -658,6 +658,69 @@ has "a second time it is refused" "$(echo "It loops." | msl feedback add shr -t 
 lacks "incoming reports are not offered back" "$(msl share shr)" "Loops forever"
 has "your own skill has nowhere to send" "$(msl share grill-me)" "is your own skill"
 
+echo "more sources: a git repository, a project install, a plugin"
+gc() { git -c user.name=t -c user.email=t@t "$@"; }
+# A skill copied by hand gets a source, and from then on updates like an installed one.
+src="$HOME/srcrepo"
+hbody() { printf -- '---\nname: handy\ndescription: test skill handy\n---\n\n# handy\n\n%s\n\n## Steps\n\nStep one.\n\n## Output\n\n%s\n' "$2" "$3" > "$1/SKILL.md"; }
+mkdir -p "$src/skills/handy" && git -C "$src" init -q
+hbody "$src/skills/handy" "Be brief." "Plain text."
+gc -C "$src" add -A && gc -C "$src" commit -qm one
+mkdir -p "$HOME/.claude/skills/handy"; hbody "$HOME/.claude/skills/handy" "Be brief." "Plain text, my way."
+msl add handy >/dev/null
+has "a skill with no source says how to give it one" "$(msl source handy)" "has no source on record"
+has "update says so too" "$(msl update handy 2>&1 || true)" "msl source handy <git-url>"
+check "a folder without a skill is refused" fails msl source handy "$src" --path nowhere
+has "and the skill stays your own" "$(msl source handy)" "has no source on record"
+out="$(msl source handy "$src" --path skills/handy)"
+has "source records the repository and the folder" "$out" "v2: handy now has a source: $src (skills/handy), upstream"
+has "what the copy differs in counts as your changes" "$out" "Your copy differs from it in 1 file(s)"
+has "status --json shows the kind and the base" "$(msl status handy --json)" '"kind":"git"'
+has "its difference is a patch for the source" "$(msl diff handy --upstream)" "+Plain text, my way."
+has "nothing new upstream: up to date" "$(msl update handy)" "handy is up to date"
+hbody "$src/skills/handy" "Be brief and kind." "Plain text."
+gc -C "$src" add -A && gc -C "$src" commit -qm two
+out="$(msl update handy)"
+has "update fetches the repository" "$out" "fetching $src (skills/handy)"
+has "and replays your edits on the new version" "$out" "handy now runs upstream"
+out="$(cat "$HOME/.claude/skills/handy/SKILL.md")"
+if grep -qF -- "Be brief and kind." <<<"$out" && grep -qF -- "Plain text, my way." <<<"$out"; then ok "the result has both"; else bad "the result has both" "$out"; fi
+hbody "$src/skills/handy" "Be brief, kind and clear." "Plain text."
+gc -C "$src" add -A && gc -C "$src" commit -qm three
+out="$(msl update 2>&1 || true)"
+has "updating everything fetches git sources too" "$out" "handy now runs upstream"
+has "share knows where it goes" "$(msl share handy)" "source: $src, folder skills/handy"
+# A skill the skills CLI installed in a project is described by that project's lock file.
+proj="$HOME/proj2"; mkdir -p "$proj" && git -C "$proj" init -q
+skill "$proj/.agents/skills/pskill" pskill "Project one."
+plock() { printf '{"version":2,"skills":{"pskill":{"source":"acme/skills","sourceType":"github","skillPath":"skills/pskill/SKILL.md","computedHash":"%s"}}}' "$1" > "$proj/skills-lock.json"; }
+plock p1p1p1p1p1p1aaaa
+has "a project install is recognized from the project's lock file" "$(cd "$proj" && msl add pskill)" "added pskill (skills-cli, from https://github.com/acme/skills.git (skills/pskill))"
+check "its record names the lock file" grep -q '^lock: ~/proj2/skills-lock.json$' "$HOME/.meta-skill-loop/skills/pskill/skill.yaml"
+skill "$proj/.agents/skills/pskill" pskill "Project two."
+plock p2p2p2p2p2p2bbbb
+has "an update in the project is seen" "$(state_of pskill)" "upstream"
+has "and taken" "$(msl update pskill --no-fetch)" "pskill updated to upstream p2p2p2p2p2p2"
+# A skill that came with a Claude Code plugin.
+pc="$HOME/.claude/plugins/cache/mkt/toolkit"
+skill "$pc/1.0.0/skills/plug" plug "Plugin one."
+printf '{"mkt":{"source":{"source":"github","repo":"acme/toolkit"}}}' > "$HOME/.claude/plugins/known_marketplaces.json"
+has "plugin skills are listed" "$(msl add)" "plug "
+out="$(echo "It did the wrong thing." | msl feedback add plug -t "Wrong thing")"
+has "feedback on a plugin skill starts tracking it" "$out" "now tracking plug (plugin, from https://github.com/acme/toolkit.git) as v1"
+has "and says what a plugin skill is" "$out" "it belongs to the plugin mkt/toolkit"
+echo "My tweak." >> "$pc/1.0.0/skills/plug/SKILL.md"
+has "a change inside a plugin is not kept" "$(msl keep plug -m tweak 2>&1 || true)" "would not last"
+msl discard plug >/dev/null
+has "share points at the plugin's source" "$(msl share plug)" "source: https://github.com/acme/toolkit.git"
+skill "$pc/1.1.0/skills/plug" plug "Plugin two."
+touch -t 202001010000 "$pc/1.0.0"
+has "a new plugin version is noticed" "$(msl status plug)" "its plugin was updated to 1.1.0"
+has "the skill is followed to its new folder" "$(msl path plug)" "/toolkit/1.1.0/skills/plug"
+has "and update records it" "$(msl update plug)" "plug updated to upstream 1.1.0"
+has "the plugin's folder holds the plugin's text" "$(cat "$pc/1.1.0/skills/plug/SKILL.md")" "Plugin two."
+has "feedback survives the plugin update" "$(msl feedback list plug)" "Wrong thing"
+
 echo "update by replay: edits from before changes were recorded"
 lg="$HOME/.agents/skills/legacy"
 skill "$lg" legacy "Line one.

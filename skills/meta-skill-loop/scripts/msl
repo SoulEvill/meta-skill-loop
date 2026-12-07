@@ -335,9 +335,48 @@ in_user_root() {
   return 1
 }
 
+# Skills that come with Claude Code plugins. A plugin is unpacked into
+# <cache>/<marketplace>/<plugin>/<version>/, a new folder for every version, with its
+# skills in skills/<name>/. Listed from each plugin's newest version: "name TAB dir".
+plugin_cache() { printf '%s\n' "${CLAUDE_CODE_PLUGIN_CACHE_DIR:-$HOME/.claude/plugins/cache}"; }
+plugin_version_dir() { # <cache>/<marketplace>/<plugin> -> its newest version folder
+  local d newest=""
+  for d in "$1"/*/; do
+    [ -d "$d" ] || continue
+    if [ -z "$newest" ] || [ "$d" -nt "$newest" ]; then newest="$d"; fi
+  done
+  [ -z "$newest" ] || printf '%s\n' "${newest%/}"
+}
+plugin_skills() {
+  local cache pd vd f n
+  cache="$(plugin_cache)"
+  [ -d "$cache" ] || return 0
+  for pd in "$cache"/*/*/; do
+    [ -d "$pd" ] || continue
+    vd="$(plugin_version_dir "${pd%/}")"
+    [ -n "$vd" ] || continue
+    for f in "$vd"/skills/*/SKILL.md; do
+      [ -f "$f" ] || continue
+      n="$(fm_get "$f" name)"
+      [ -n "$n" ] || n="$(basename "$(dirname "$f")")"
+      printf '%s\t%s\n' "$n" "$(dirname "$f")"
+    done
+  done
+  return 0
+}
+# The plugin a folder belongs to, as "marketplace/plugin TAB version TAB path inside it".
+plugin_of() { # physical-dir
+  local cache rest
+  cache="$(abspath "$(plugin_cache)" 2>/dev/null || true)"
+  [ -n "$cache" ] || return 0
+  case "$1" in "$cache"/*/*/*/*) ;; *) return 0 ;; esac
+  rest="${1#"$cache"/}"
+  printf '%s\t%s\t%s\n' "$(printf '%s' "$rest" | cut -d/ -f1-2)" "$(printf '%s' "$rest" | cut -d/ -f3)" "$(printf '%s' "$rest" | cut -d/ -f4-)"
+}
+
 # Every installed skill as "name<TAB>physical-dir", in root order, deduplicated.
 all_skills() {
-  skill_roots | while IFS= read -r root; do
+  { skill_roots | while IFS= read -r root; do
     [ -d "$root" ] || continue
     find -L "$root" -maxdepth 3 -name SKILL.md 2>/dev/null | while IFS= read -r f; do
       case "${f#"$root"/}" in .*|*/.*) continue ;; esac
@@ -346,7 +385,11 @@ all_skills() {
       [ -n "$n" ] || n="$(basename "$d")"
       printf '%s\t%s\n' "$n" "$d"
     done
-  done | awk -F '\t' '!seen[$2]++'
+  done
+  plugin_skills | while IFS="$TAB" read -r n d; do
+    d="$(abspath "$d")" || continue
+    printf '%s\t%s\n' "$n" "$d"
+  done; } | awk -F '\t' '!seen[$2]++'
 }
 
 # Every place a skill named $1 is installed, links included: "path TAB physical-dir".
@@ -362,14 +405,31 @@ install_paths() {
       printf '%s\t%s\n' "$d" "$(abspath "$d")"
     done
   done | awk -F '\t' '!seen[$1]++'
+  plugin_skills | while IFS="$TAB" read -r n d; do
+    [ "$n" != "$1" ] || printf '%s\t%s\n' "$d" "$(abspath "$d")"
+  done
 }
 
-# Read a skill's entry in the `skills` CLI lock file (~/.agents/.skill-lock.json).
-#   lock_info <name> url    -> https://github.com/o/r.git
-#   lock_info <name> path   -> skills/<name> (the folder inside that repo)
-#   lock_info <name> rev    -> first 12 chars of the upstream folder hash
+# The `skills` CLI keeps one lock file for the skills it installed for the user
+# (~/.agents/.skill-lock.json) and one per project (skills-lock.json at its top).
+# Which one speaks for a folder: the user's for a folder in a user-level skills
+# directory, else the nearest skills-lock.json above it.
+lock_file_for() { # physical-dir
+  local d="$1"
+  if in_user_root "$1"; then printf '%s\n' "$HOME/.agents/.skill-lock.json"; return 0; fi
+  while [ -n "$d" ] && [ "$d" != / ] && [ "$d" != "$HOME" ]; do
+    d="$(dirname "$d")"
+    if [ -f "$d/skills-lock.json" ]; then printf '%s\n' "$d/skills-lock.json"; return 0; fi
+  done
+  return 0
+}
+
+# Read a skill's entry in a lock file (default: the user's).
+#   lock_info <name> url [file]    -> https://github.com/o/r.git
+#   lock_info <name> path [file]   -> skills/<name> (the folder inside that repo)
+#   lock_info <name> rev [file]    -> first 12 chars of the upstream folder hash
 lock_info() {
-  local lock="$HOME/.agents/.skill-lock.json"
+  local lock="${3:-$HOME/.agents/.skill-lock.json}"
   [ -f "$lock" ] || return 0
   command -v node >/dev/null 2>&1 || return 0
   node -e '
@@ -381,9 +441,30 @@ lock_info() {
     let out = "";
     if (what === "rev") out = String(e.skillFolderHash || e.computedHash || "").slice(0, 12);
     else if (what === "path") out = String(e.skillPath || "").replace(/\/?SKILL\.md$/, "");
-    else out = e.sourceUrl || e.source || "";
+    else {
+      out = e.sourceUrl || e.source || "";
+      // A project lock names a GitHub source as owner/repo.
+      if (/^[\w.-]+\/[\w.-]+$/.test(out) && (!e.sourceType || e.sourceType === "github")) out = "https://github.com/" + out + ".git";
+    }
     process.stdout.write(out);
   ' "$lock" "$1" "$2" 2>/dev/null || true
+}
+
+# Where a marketplace of Claude Code plugins comes from, if Claude Code recorded it.
+marketplace_url() { # marketplace
+  local f="$HOME/.claude/plugins/known_marketplaces.json"
+  [ -f "$f" ] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+  node -e '
+    const fs = require("fs");
+    const [f, name] = process.argv.slice(1);
+    const e = (JSON.parse(fs.readFileSync(f, "utf8")) || {})[name];
+    if (!e) process.exit(0);
+    const s = e.source || {};
+    let out = typeof s === "string" ? s : (s.url || s.repo || "");
+    if (/^[\w.-]+\/[\w.-]+$/.test(out)) out = "https://github.com/" + out + ".git";
+    process.stdout.write(out);
+  ' "$f" "$1" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------- managed state ---
@@ -401,6 +482,26 @@ require_managed() {
 meta_get() { field "$(meta_file "$1")" "$2"; }
 
 meta_path() { untilde "$(meta_get "$1" path)"; }
+# The lock file that describes a skills-CLI skill: the user's, or its project's.
+skill_lock() { local l; l="$(meta_get "$1" lock)"; if [ -n "$l" ]; then untilde "$l"; else printf '%s\n' "$HOME/.agents/.skill-lock.json"; fi; }
+# Set (or with no value, drop) one top-level line of skill.yaml. Links stay last.
+meta_set() { # key field [value]
+  local f tmp
+  f="$(meta_file "$1")"; tmp="$(mktemp)"
+  awk -v k="$2" -v v="${3:-}" -v del="$([ $# -ge 3 ] || echo 1)" '
+    index($0, k ": ") == 1 { if (!del) print k ": " v; done = 1; next }
+    /^links:/ && !done { if (!del) print k ": " v; done = 1 }
+    { print }
+    END { if (!done && !del) print k ": " v }' "$f" > "$tmp"
+  mv "$tmp" "$f"
+}
+# Where a plugin skill is right now: in its plugin's newest version folder.
+plugin_folder() { # key
+  local vd rel
+  vd="$(plugin_version_dir "$(plugin_cache)/$(meta_get "$1" plugin)")"
+  rel="$(meta_get "$1" plugin_path)"
+  if [ -n "$vd" ] && [ -f "$vd/$rel/SKILL.md" ]; then printf '%s\n' "$vd/$rel"; fi
+}
 
 # A tracked skill is known to msl by its key: normally the skill's own name, or the
 # name given with `msl add <path> --as <key>` when two skills share a name. The name
@@ -486,9 +587,19 @@ g() {
 gw() { local d="$1"; shift; git -C "$d" -c user.name=meta-skill-loop -c user.email=msl@localhost "$@"; }
 
 use_skill() {
+  local p
   require_managed "$1"
   GD="$(skill_dir "$1")/git"
   PRIMARY="$(meta_path "$1")"
+  # A plugin update puts the skill in a new folder: follow it.
+  if [ "$(meta_get "$1" kind)" = plugin ]; then
+    p="$(plugin_folder "$1")"
+    if [ -n "$p" ] && [ "$p" != "$PRIMARY" ]; then
+      meta_set "$1" path "$(tilde "$p")"
+      g config core.worktree "$p"
+      PRIMARY="$p"
+    fi
+  fi
 }
 
 has_upstream() { g show-ref -q --verify refs/heads/upstream; }
@@ -533,7 +644,10 @@ see_rev() { [ -z "${1:-}" ] || g config msl.seenrev "$1"; }
 
 # The revision the skill's source reports right now (empty if unknown).
 current_rev() { # name
-  [ "$(meta_get "$1" kind)" != skills-cli ] || lock_info "$(skill_name "$1")" rev
+  case "$(meta_get "$1" kind)" in
+    skills-cli) lock_info "$(skill_name "$1")" rev "$(skill_lock "$1")" ;;
+    plugin) plugin_of "$(abspath "$PRIMARY" 2>/dev/null || true)" | cut -f2 ;;   # the version folder it is in
+  esac
 }
 
 version_at() { g tag --points-at "$1" 2>/dev/null | grep -E '^v[0-9]+$' | sort -t v -k2 -n | tail -n 1 || true; }
@@ -1238,18 +1352,19 @@ EOF
 
 # The skills CLI lock has one entry per name. Does it describe another folder than
 # this one: the CLI's own ~/.agents/skills/<name>, or a skill already tracked from it?
-lock_spoken_for() { # installed-name physical-dir
+lock_spoken_for() { # installed-name physical-dir lock-file
   local k canon
-  canon="$(abspath "$HOME/.agents/skills/$1" 2>/dev/null || true)"
+  canon="$(abspath "$(dirname "$3")/skills/$1" 2>/dev/null || true)"                 # the user's: ~/.agents/skills/<name>
+  [ "$(basename "$3")" != skills-lock.json ] || canon="$(abspath "$(dirname "$3")/.agents/skills/$1" 2>/dev/null || true)"
   if [ -n "$canon" ] && [ "$canon" != "$2" ]; then return 0; fi
   for k in $(managed_names | tr '\n' ' '); do
-    if [ "$(skill_name "$k")" = "$1" ] && [ "$(meta_get "$k" kind)" = skills-cli ]; then return 0; fi
+    if [ "$(skill_name "$k")" = "$1" ] && [ "$(meta_get "$k" kind)" = skills-cli ] && [ "$(skill_lock "$k")" = "$3" ]; then return 0; fi
   done
   return 1
 }
 
 cmd_add() {
-  local target="" kind="" url="" spath="" rev="" name="" key="" dir="" primary="" first="" found agents here real p phys links="" notes=""
+  local target="" kind="" url="" spath="" rev="" name="" key="" dir="" primary="" first="" found agents here real p phys links="" notes="" lockf="" plug=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --kind) need "$@"; kind="$2"; shift ;;
@@ -1323,13 +1438,21 @@ EOF
   # Who else writes this folder decides whether it has an upstream. The skills CLI lock
   # is global and keyed by name, so it only speaks for a folder the CLI installed
   # (directly in a user-level skills folder), not a same-named skill in a project.
+  # A skill that came with a Claude Code plugin has its plugin as upstream.
+  plug="$(plugin_of "$real")"
+  lockf="$(lock_file_for "$real")"
   if [ -z "$kind" ]; then
-    if [ -n "$(lock_info "$name" url)" ] && in_user_root "$primary" && ! lock_spoken_for "$name" "$real"; then kind="skills-cli"; else kind="local"; fi
+    if [ -n "$plug" ]; then kind="plugin"
+    elif [ -n "$lockf" ] && [ -n "$(lock_info "$name" url "$lockf")" ] && ! lock_spoken_for "$name" "$real" "$lockf"; then kind="skills-cli"
+    else kind="local"; fi
   fi
   case "$kind" in
     local) ;;
-    skills-cli) url="$(lock_info "$name" url)"; spath="$(lock_info "$name" path)" ;;
-    *) die "kind must be local or skills-cli" ;;
+    skills-cli) [ -n "$lockf" ] || lockf="$HOME/.agents/.skill-lock.json"
+      url="$(lock_info "$name" url "$lockf")"; spath="$(lock_info "$name" path "$lockf")" ;;
+    plugin) [ -n "$plug" ] || die "$(tilde "$primary") is not inside a Claude Code plugin"
+      url="$(marketplace_url "$(printf '%s' "$plug" | cut -f1 | cut -d/ -f1)")" ;;
+    *) die "kind must be local, skills-cli or plugin" ;;
   esac
 
   mkdir -p "$(skill_dir "$key")/feedback"
@@ -1339,6 +1462,11 @@ $links
 EOF
   write_meta "$@"
   name="$key"
+  if [ "$kind" = skills-cli ] && [ "$lockf" != "$HOME/.agents/.skill-lock.json" ]; then meta_set "$name" lock "$(tilde "$lockf")"; fi
+  if [ "$kind" = plugin ]; then
+    meta_set "$name" plugin "$(printf '%s' "$plug" | cut -f1)"
+    meta_set "$name" plugin_path "$(printf '%s' "$plug" | cut -f3)"
+  fi
   GD="$(skill_dir "$name")/git"
   PRIMARY="$primary"
   git init -q --bare "$GD"
@@ -1346,7 +1474,7 @@ EOF
   g config core.worktree "$PRIMARY"
   g symbolic-ref HEAD refs/heads/mine
   stage g
-  if [ "$kind" = skills-cli ]; then
+  if [ "$kind" != local ]; then
     rev="$(current_rev "$name")"
     g commit -q --allow-empty -m "v1: added to meta-skill-loop" -m "Upstream-Rev: ${rev:-unknown}"
     g branch upstream
@@ -1358,6 +1486,7 @@ EOF
   queue_hook version "$name" v1
 
   printf 'added %s (%s%s) as v1\n  %s\n%s' "$name" "$kind" "${url:+, from $(source_of "$name")}" "$(tilde "$PRIMARY")" "$notes"
+  [ "$kind" != plugin ] || printf 'note: it belongs to the plugin %s, which replaces this folder with each new version. Feedback and reports work as usual; to change the skill for yourself, copy the folder to ~/.claude/skills/ and track the copy.\n' "$(printf '%s' "$plug" | cut -f1)"
   return 0
 }
 
@@ -1418,7 +1547,12 @@ status_notes() { # name state -> extra lines, each naming the command that deals
   local name="$1" state="$2" l
   case "$state" in
     changed) printf '  %s: live edits, not a version yet (saved). Show: msl diff %s. Then msl keep %s -m "<what changed>" or msl discard %s.\n' "$name" "$name" "$name" "$name" ;;
-    upstream) printf '  %s: an installer (update or reinstall) replaced your version in the folder; your version is safe. Take it from here: msl update %s\n' "$name" "$name" ;;
+    upstream)
+      if [ "$(meta_get "$name" kind)" = plugin ]; then
+        printf '  %s: its plugin was updated to %s. Record the new version: msl update %s\n' "$name" "$(current_rev "$name")" "$name"
+      else
+        printf '  %s: an installer (update or reinstall) replaced your version in the folder; your version is safe. Take it from here: msl update %s\n' "$name" "$name"
+      fi ;;
     missing) printf '  %s: folder is gone. Stop tracking it: msl remove %s\n' "$name" "$name" ;;
   esac
   [ "$state" != missing ] || return 0
@@ -1772,6 +1906,9 @@ cmd_keep() { # name -m summary [--why reason] [--fixes ids]
   esac
   check_ids "$fixes" "$name"
   autosave
+  if [ "$(meta_get "$name" kind)" = plugin ]; then
+    die "$name belongs to the plugin $(meta_get "$name" plugin): Claude Code replaces its folder with each plugin version, so a change kept there would not last (your edits are saved: msl restore $name). To change it for yourself, copy the folder to ~/.claude/skills/, track the copy (msl add <that folder>) and make the change there. To have it fixed for everyone: msl share $name"
+  fi
   v="$(commit_version "$name" "$msg")" || version_failed "$name"
   [ -z "$fixes" ] || mark_applied "$fixes" "$v"
   cid="$(new_change "$name" "$msg" "$v" "$(g rev-parse mine)" "$why")"
@@ -2004,7 +2141,7 @@ cmd_update() {
 # "Update my skills": every tracked skill that has a source, in one go. The skills CLI
 # runs once for all of them; each skill then goes through the same steps as update_one.
 update_all() {
-  local fetch=1 check="" n names="" rc=0 any="" installed="" st
+  local fetch=1 check="" n names="" rc=0 any="" installed="" st projects="" first="" nf
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) ;;
@@ -2026,30 +2163,141 @@ update_all() {
         printf '%s: skipped, it has live edits (saved). Keep or discard them, then: msl update %s\n' "$n" "$n"
         rc=1 ;;
       missing) printf '%s: skipped, its folder is gone (%s)\n' "$n" "$(tilde "$PRIMARY")"; rc=1 ;;
-      clean) names="$names $n"; [ "$(meta_get "$n" kind)" != skills-cli ] || installed="$installed $(skill_name "$n")" ;;
+      clean)
+        names="$names $n"
+        if [ "$(meta_get "$n" kind)" = skills-cli ]; then
+          if [ "$(basename "$(skill_lock "$n")")" = skills-lock.json ]; then projects="$projects $n"
+          else installed="$installed $(skill_name "$n")"; first="${first:-$n}"; fi
+        fi ;;
       *) names="$names $n" ;;
     esac
   done
   [ -n "$any" ] || { printf 'No tracked skill has a source to update from.\n'; return 0; }
-  if [ "$fetch" = 1 ] && [ -n "$installed" ]; then
+  if [ "$fetch" = 1 ] && [ -n "$installed$projects" ]; then
     command -v npx >/dev/null 2>&1 || die "npx not found; install Node.js, or update with the skills CLI yourself and rerun with --no-fetch"
     printf 'fetching the latest versions with the skills CLI...\n'
+    # One call for everything installed for the user, one per project skill.
     # shellcheck disable=SC2086
-    DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 npx -y skills update $installed -g -y >/dev/null 2>&1 \
-      || warn "skills CLI update reported a problem; continuing with what is on disk"
+    [ -z "$installed" ] || skills_update "$first" $installed
+    for n in $projects; do skills_update "$n" "$(skill_name "$n")"; done
   fi
   for n in $names; do
     # A subshell per skill: one that can't be updated (a waiting review, say) says why
     # and the rest still go through. Errors inside must still stop that skill, which a
     # subshell on the left of || would not do.
+    nf="--no-fetch"   # the skills CLI has run already; a git source fetches itself
+    if [ "$fetch" = 1 ] && [ "$(meta_get "$n" kind)" = git ]; then nf=""; fi
     set +e
     # shellcheck disable=SC2086
-    ( set -e; update_one "$n" --no-fetch $check )
+    ( set -e; update_one "$n" $nf $check )
     st=$?
     set -e
     [ "$st" = 0 ] || rc=1
   done
   return "$rc"
+}
+
+# Run the skills CLI's update for some skills of one lock file (the user's, or a project's).
+skills_update() { # key installed-names...
+  local lockf
+  lockf="$(skill_lock "$1")"; shift
+  if [ "$(basename "$lockf")" = skills-lock.json ]; then
+    # shellcheck disable=SC2086
+    ( cd "$(dirname "$lockf")" && DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 npx -y skills update "$@" -p -y >/dev/null 2>&1 ) \
+      || warn "skills CLI update reported a problem; continuing with what is on disk"
+  else
+    DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 npx -y skills update "$@" -g -y >/dev/null 2>&1 \
+      || warn "skills CLI update reported a problem; continuing with what is on disk"
+  fi
+}
+
+# A skill whose source is a folder in any git repository (msl source): fetch the
+# repository's current state and record that folder as the newest upstream. The live
+# skill folder is not touched.
+fetch_git() { # name
+  local name="$1" url spath ref tmp rev t c
+  url="$(meta_get "$name" source_url)"; spath="$(meta_get "$name" source_path)"; ref="$(meta_get "$name" source_ref)"
+  command -v git >/dev/null 2>&1 || die "git not found"
+  tmp="$(skill_dir "$name")/source.tmp"
+  rm -rf "$tmp"
+  printf 'fetching %s%s...\n' "$url" "${spath:+ ($spath)}"
+  # shellcheck disable=SC2086
+  git clone -q --depth 1 ${ref:+--branch "$ref"} "$url" "$tmp" >/dev/null 2>&1 \
+    || { rm -rf "$tmp"; die "could not fetch $url${ref:+ at $ref}; nothing was changed"; }
+  if [ ! -f "$tmp/${spath:-.}/SKILL.md" ]; then
+    rm -rf "$tmp"
+    die "there is no skill (no SKILL.md) in ${spath:-the top folder} of $url; nothing was changed. Name its folder: msl source $name $url --path <folder>"
+  fi
+  rev="$(git -C "$tmp" rev-parse HEAD | cut -c1-12)"
+  if has_upstream; then
+    if import_upstream "$tmp/${spath:-.}" "$rev"; then printf 'recorded upstream %s\n' "$rev"; fi
+  else
+    t="$(tree_of_dir "$tmp/${spath:-.}")"
+    c="$(g commit-tree "$t" -m "upstream: $rev" -m "Upstream-Rev: $rev")"
+    g update-ref refs/heads/upstream "$c"
+    printf 'recorded upstream %s\n' "$rev"
+  fi
+  rm -rf "$tmp"
+}
+
+# msl source <name>                              where the skill comes from
+# msl source <name> <git-url> [--path dir] [--ref branch-or-tag]
+# Give a skill you copied by hand a source: a folder in a git repository. From then
+# on it updates like any installed skill, with your changes replayed on each new
+# version. What your copy differs in right now counts as your changes.
+cmd_source() {
+  local name="" url="" spath="" ref="" kind v c n
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --path) need "$@"; spath="${2#./}"; spath="${spath%/}"; shift ;;
+      --ref) need "$@"; ref="$2"; shift ;;
+      -*) die "source: unknown option $1" ;;
+      *) if [ -z "$name" ]; then name="$1"; else url="$1"; fi ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: msl source <name> [<git-url> [--path <folder in it>] [--ref <branch or tag>]]"
+  use_skill "$name"
+  kind="$(meta_get "$name" kind)"
+  if [ -z "$url" ]; then
+    if [ -n "$(meta_get "$name" source_url)" ]; then
+      printf '%s (%s): %s%s\n' "$name" "$kind" "$(source_of "$name")" "$(r="$(meta_get "$name" source_ref)"; [ -z "$r" ] || printf ' at %s' "$r")"
+      ! has_upstream || printf 'your version is built on upstream %s\n' "$(base_rev)"
+    else
+      printf '%s (%s) has no source on record. If it came from a git repository: msl source %s <git-url> [--path <folder in it>]\n' "$name" "$kind" "$name"
+    fi
+    return 0
+  fi
+  case "$kind" in
+    local|git) ;;
+    *) die "$name is installed by $([ "$kind" = plugin ] && echo "a Claude Code plugin" || echo "the skills CLI"), which already knows its source ($(source_of "$name"))" ;;
+  esac
+  [ "$spath" != . ] || spath=""
+  require_clean_for "$name"
+  [ ! -d "$(merge_dir "$name")" ] || die "an update of $name is waiting; finish or drop it first (msl update $name --abort)"
+  meta_set "$name" kind git
+  meta_set "$name" source_url "$url"
+  if [ -n "$spath" ]; then meta_set "$name" source_path "$spath"; else meta_set "$name" source_path; fi
+  if [ -n "$ref" ]; then meta_set "$name" source_ref "$ref"; else meta_set "$name" source_ref; fi
+  if ! ( fetch_git "$name" ); then
+    # Nothing was fetched: leave the skill as it was.
+    if [ "$kind" = local ]; then meta_set "$name" kind local; meta_set "$name" source_url; meta_set "$name" source_path; meta_set "$name" source_ref; fi
+    exit 1
+  fi
+  # Your version is now "that upstream plus your changes": say so in a version.
+  v="$(next_version)"
+  c="$(g commit-tree "$(mine_tree)" -p mine -m "$v: source set to $url${spath:+ ($spath)}" -m "Base: $(g rev-parse upstream)")" || version_failed "$name"
+  g update-ref refs/heads/mine "$c" || version_failed "$name"
+  tag_version "$name" "$v" >/dev/null || version_failed "$name"
+  printf '%s: %s now has a source: %s, upstream %s\n' "$v" "$name" "$(source_of "$name")" "$(latest_upstream_rev)"
+  if has_refinements; then
+    n="$(g diff --name-only "$(base_commit)" mine | grep -c . || true)"
+    printf 'Your copy differs from it in %s file(s). Those differences count as your changes and are carried over by updates: msl diff %s --upstream\n' "$n" "$name"
+    printf 'To drop them and run the skill as published: msl update %s --take-upstream\n' "$name"
+  else
+    printf 'Your copy is the same as the published one.\n'
+  fi
+  printf 'From now on: msl update %s\n' "$name"
 }
 
 update_one() {
@@ -2075,7 +2323,7 @@ update_one() {
   use_skill "$name"
   kind="$(meta_get "$name" kind)"
   wt="$(merge_dir "$name")"
-  has_upstream || die "$name is your own skill ($kind): it has no upstream to update from. Changes made by other means (a git pull, an edit) show up as live edits to keep or discard."
+  has_upstream || die "$name is your own skill ($kind): it has no upstream to update from. Changes made by other means (a git pull, an edit) show up as live edits to keep or discard. If it came from a git repository, say so and it updates from there: msl source $name <git-url> [--path <folder in it>]"
 
   case "$mode" in
     abort)
@@ -2094,10 +2342,14 @@ update_one() {
 
   # 1. Bring in the new upstream.
   if [ "$fetch" = 1 ] && [ "$state" = clean ]; then
-    command -v npx >/dev/null 2>&1 || die "npx not found; install Node.js, or update with the skills CLI yourself and rerun with --no-fetch"
-    printf 'fetching the latest %s with the skills CLI...\n' "$name"
-    DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 npx -y skills update "$(skill_name "$name")" -g -y >/dev/null 2>&1 \
-      || warn "skills CLI update reported a problem; continuing with what is on disk"
+    case "$kind" in
+      skills-cli)
+        command -v npx >/dev/null 2>&1 || die "npx not found; install Node.js, or update with the skills CLI yourself and rerun with --no-fetch"
+        printf 'fetching the latest %s with the skills CLI...\n' "$name"
+        skills_update "$name" "$(skill_name "$name")" ;;
+      git) fetch_git "$name" ;;
+      plugin) ;;   # Claude Code updates plugins; msl only notices the new version
+    esac
     use_skill "$name"
     state="$(skill_state "$name")"
   fi
@@ -2105,11 +2357,12 @@ update_one() {
   # 2. Record it, and put your version back in the folder.
   if [ "$state" = upstream ]; then
     record_upstream "$name"
-    checkout_mine
+    [ "$kind" = plugin ] || checkout_mine   # a plugin's folder is its own: nothing of yours to put back
   fi
 
   if upstream_taken; then
     printf '%s is up to date (%s, upstream %s)\n' "$name" "$(current_version)" "$(latest_upstream_rev)"
+    [ "$kind" != plugin ] || printf 'Plugins are updated by Claude Code itself (/plugin); msl picks the new version up from there.\n'
     return 0
   fi
   rev="$(latest_upstream_rev)"
@@ -2577,7 +2830,7 @@ main() {
   local cmd="${1:-help}"
   [ $# -eq 0 ] || shift
   case "$cmd" in
-    init|add|link|remove|status|path|feedback|problem|changes|refine|share|diff|keep|discard|restore|history|undo|revert|rollback|update|git) ;;
+    init|add|link|remove|status|path|source|feedback|problem|changes|refine|share|diff|keep|discard|restore|history|undo|revert|rollback|update|git) ;;
     version|--version|help|-h|--help) ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -2603,6 +2856,7 @@ main() {
     changes) cmd_changes "$@" ;;
     problem) cmd_problem "$@" ;;
     share) cmd_share "$@" ;;
+    source) cmd_source "$@" ;;
     update) cmd_update "$@" ;;
     git) cmd_git "$@" ;;
     version|--version) echo "$MSL_VERSION" ;;
