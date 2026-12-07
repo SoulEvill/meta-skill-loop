@@ -722,6 +722,63 @@ has "and update records it" "$(msl update plug)" "plug updated to upstream 1.1.0
 has "the plugin's folder holds the plugin's text" "$(cat "$pc/1.1.0/skills/plug/SKILL.md")" "Plugin two."
 has "feedback survives the plugin update" "$(msl feedback list plug)" "Wrong thing"
 
+echo "doing more unasked: notice, propose, try"
+au="$HOME/.cursor/skills/aut"
+skill "$au" aut "Answer the question.
+Then stop."
+a1="$(echo x | msl feedback add aut -t "Too long" | awk 'NR == 1 { print $1 }')"
+a2="$(echo x | msl feedback add aut -t "Rambles" | awk 'NR == 1 { print $1 }')"
+msl problem add aut -t "Answers run long" --want "Three lines at most" --entries "$a1,$a2" >/dev/null
+has "nothing is said unasked by default" "$(msl auto)" "every skill: off"
+lacks "an entry logs quietly when auto is off" "$(echo x | msl feedback add aut -t "Long again" --problem p1)" "worth refining"
+has "a level can be set for one skill" "$(msl auto aut notice)" "aut: notice"
+out="$(echo x | msl feedback add aut -t "And again" --problem p1)"
+has "notice says when a skill is worth refining" "$out" "aut is worth refining now:"
+has "with the reason" "$out" 'p1 ("Answers run long") has 4 open entries'
+has "and leaves the decision to the user" "$out" "Tell the user. If they want it refined: msl refine aut"
+has "status says so too" "$(msl status aut)" "aut: worth refining now (1 reason(s))"
+out="$(msl status aut --json)"
+check "status --json stays valid" json_ok <<<"$out"
+has "status --json has the level and the reasons" "$out" '"auto":"notice","ready":["p1 (\"Answers run long\") has 4 open entries"]'
+has "refine --json has them too" "$(msl refine aut --json)" '"auto":"notice","ready":["p1 '
+has "refine lists what calls for a change" "$(msl refine aut)" "What calls for a change now:"
+has "an urgent entry is a reason by itself" "$(echo x | msl feedback add aut -t "Deleted my file" --severity P1)" "is P1: Deleted my file"
+msl auto aut propose >/dev/null
+has "propose asks for a draft, not an edit" "$(echo x | msl feedback add aut -t "Long once more" --problem p1)" "Edit nothing until they agree."
+# try: a small wording change may be kept on trial.
+echo "Three lines at most." >> "$au/SKILL.md"
+has "a trial is refused unless the level is try" "$(msl keep aut -m "three lines" --why "ran long" --trial 2>&1 || true)" "trials are off for aut"
+msl auto aut try >/dev/null
+has "a trial needs its reason" "$(msl keep aut -m "three lines" --trial 2>&1 || true)" "a trial needs its reason"
+out="$(msl keep aut -m "three lines" --why "Answers ran long" --fixes "$a1,$a2" --trial)"
+has "try keeps a small wording change on trial" "$out" "c1 is on trial"
+check "the change is recorded as a trial" grep -q '^status: trial$' "$HOME/.meta-skill-loop/skills/aut/changes/c1.md"
+has "status names the trial" "$(msl status aut)" 'c1 ("three lines") is on trial since'
+echo "More." >> "$au/SKILL.md"
+has "one trial at a time" "$(msl keep aut -m more --why x --trial 2>&1 || true)" "is still on trial for aut"
+msl discard aut >/dev/null
+# A complaint that names the trial undoes it.
+out="$(echo "Now it cuts answers off." | msl feedback add aut -t "Cuts off" --change c1)"
+has "a complaint about a trial undoes it" "$out" 'c1 ("three lines") undone for aut'
+lacks "the wording is gone" "$(cat "$au/SKILL.md")" "Three lines at most."
+has "and what it fixed is open again" "$out" "reopened $a1"
+check "the trial is recorded as undone" grep -q '^status: undone$' "$HOME/.meta-skill-loop/skills/aut/changes/c1.md"
+# What a trial may not be.
+echo "x" > "$au/run.sh"
+has "a trial may not touch scripts" "$(msl keep aut -m script --why x --trial 2>&1 || true)" "a trial may only reword text files"
+msl discard aut >/dev/null
+i=0; while [ "$i" -lt 31 ]; do echo "line $i" >> "$au/SKILL.md"; i=$((i + 1)); done
+has "nor be large" "$(msl keep aut -m big --why x --trial 2>&1 || true)" "30 changed lines at most"
+msl discard aut >/dev/null
+# A trial that works stays.
+echo "Keep it to three lines." >> "$au/SKILL.md"
+msl keep aut -m "three lines, softer" --why "Answers ran long" --trial >/dev/null
+has "confirm makes a trial stay" "$(msl confirm aut c2)" 'c2 ("three lines, softer") stays in aut'
+check "as an ordinary change" grep -q '^status: local$' "$HOME/.meta-skill-loop/skills/aut/changes/c2.md"
+has "the default can be raised for every skill" "$(msl auto notice)" "every skill: notice"
+has "and one skill keeps its own level" "$(msl auto)" "aut: try"
+msl auto off >/dev/null
+
 echo "update by replay: files in the way, going back, recovery"
 rb="$HOME/.agents/skills/rb"
 rbfiles() { # rule-line notes-line

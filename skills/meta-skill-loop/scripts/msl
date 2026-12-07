@@ -1123,6 +1123,140 @@ EOF
     }'
 }
 
+# ------------------------------------------------- how much msl does unasked ---
+# Off by default: a skill changes only when the user asks. `msl auto` raises that,
+# for every skill or for one:
+#   off      nothing happens unasked
+#   notice   when a skill has gathered enough to be worth refining, msl says so
+#   propose  ... and tells the agent to draft the change and show it (nothing is
+#            edited until the user agrees)
+#   try      ... and lets the agent make a small wording change at once, kept as a
+#            trial: a complaint that names it undoes it, `msl confirm` makes it stay
+# msl only does the mechanical part: it says when (readiness), limits what a trial
+# may be, and undoes a trial that draws a complaint. The judgment stays with the
+# agent and the user, and any other loop can use the same pieces: readiness is in
+# `msl refine --json`, trials are `msl keep --trial`.
+
+auto_level() { # name -> off | notice | propose | try
+  local l
+  l="$(meta_get "$1" auto)"
+  [ -n "$l" ] || l="$(field "$MSL_HOME/workspace.yaml" auto)"
+  printf '%s\n' "${l:-off}"
+}
+
+# Why a skill is worth refining now, one reason per line (nothing: no reason yet).
+readiness() { # name
+  local f
+  { entries_tsv "$1"
+    echo "=problems"; problem_states "$1"
+    echo "=titles"
+    while IFS= read -r f; do [ -z "$f" ] || printf '%s\t%s\n' "$(field "$f" id)" "$(field "$f" title)"; done <<EOF
+$(record_files "$1" problems)
+$(record_files "$1" changes)
+EOF
+    echo "=changes"; change_outcomes "$1"
+  } | awk -F '\t' '
+    /^=problems$/ { part = "p"; next } /^=titles$/ { part = "t"; next } /^=changes$/ { part = "c"; next }
+    part == "" {
+      if ($2 != "open") next
+      if ($5 == "-" && $6 == "-") loose++
+      if ($7 == "P0" || $7 == "P1") urgent[++nu] = $1 " is " $7 ": " $8
+      next
+    }
+    part == "p" { pstate[$1] = $2; popen[$1] = $3; porder[++np] = $1; next }
+    part == "t" { title[$1] = $2; next }
+    part == "c" { if ($2 == "regressed") reg[++nr] = $1; next }
+    END {
+      for (i = 1; i <= nu; i++) print urgent[i]
+      for (i = 1; i <= np; i++) {
+        p = porder[i]
+        if (pstate[p] == "regressed") print p " (\"" title[p] "\") came back after a fix"
+        else if (popen[p] >= 2) print p " (\"" title[p] "\") has " popen[p] " open entries"
+      }
+      for (i = 1; i <= nr; i++) print reg[i] " (\"" title[reg[i]] "\") drew a complaint after it was made"
+      if (loose >= 3) print loose " open entries are not grouped into a problem yet"
+    }'
+}
+
+# What to do about it, by level. Printed after an entry is logged and in status.
+auto_note() { # name
+  local level why
+  level="$(auto_level "$1")"
+  [ "$level" != off ] || return 0
+  why="$(readiness "$1")"
+  [ -n "$why" ] || return 0
+  printf '%s is worth refining now:\n%s\n' "$1" "$(printf '%s\n' "$why" | sed 's/^/  - /')"
+  case "$level" in
+    notice) printf 'Tell the user. If they want it refined: msl refine %s\n' "$1" ;;
+    propose) printf 'Draft the change now (msl refine %s) and show the user the diff. Edit nothing until they agree.\n' "$1" ;;
+    try) printf 'If the fix is a small wording change, make it now and keep it on trial: msl keep %s -m "<what changed>" --why "<why>" --fixes <fb-ids> --trial. Then tell the user what changed and that "undo that" takes it back. Anything bigger: draft it (msl refine %s) and show the diff first.\n' "$1" "$1" ;;
+  esac
+}
+
+cmd_auto() { # [name] [off|notice|propose|try]
+  local name="" level="" n l
+  for n in "$@"; do
+    case "$n" in
+      off|notice|propose|try) level="$n" ;;
+      -*) die "auto: unknown option $n" ;;
+      *) [ -z "$name" ] || die "usage: msl auto [<name>] [off|notice|propose|try]"; name="$n" ;;
+    esac
+  done
+  if [ -n "$name" ]; then
+    use_skill "$name"
+    if [ -n "$level" ]; then
+      meta_set "$name" auto "$level"
+      printf '%s: %s\n' "$name" "$level"
+    else
+      printf '%s: %s%s\n' "$name" "$(auto_level "$name")" "$([ -n "$(meta_get "$name" auto)" ] || printf ' (the default)')"
+    fi
+    return 0
+  fi
+  if [ -n "$level" ]; then
+    l="$(mktemp)"
+    { awk 'index($0, "auto: ") != 1' "$MSL_HOME/workspace.yaml"; printf 'auto: %s\n' "$level"; } > "$l"
+    mv "$l" "$MSL_HOME/workspace.yaml"
+    printf 'every skill: %s (one skill can differ: msl auto <name> <level>)\n' "$level"
+    return 0
+  fi
+  l="$(field "$MSL_HOME/workspace.yaml" auto)"
+  printf 'every skill: %s\n' "${l:-off}"
+  for n in $(managed_names | tr '\n' ' '); do
+    l="$(meta_get "$n" auto)"
+    [ -z "$l" ] || printf '%s: %s\n' "$n" "$l"
+  done
+  printf '\n  off      nothing happens unasked\n  notice   say when a skill is worth refining\n  propose  ... and draft the change for the user to approve\n  try      ... and make small wording changes at once, on trial (a complaint undoes one)\nSet it: msl auto [<name>] <level>\n'
+}
+
+# A change on trial stays: the user said it is good, or nobody complained.
+cmd_confirm() { # name cN
+  local name="${1:-}" id="${2:-}" f
+  if [ -z "$name" ] || [ -z "$id" ]; then die "usage: msl confirm <name> <cN>"; fi
+  use_skill "$name"
+  require_change "$name" "$id"
+  f="$(change_file "$name" "$id")"
+  [ "$(field "$f" status)" = trial ] || die "$id is not on trial (it is $(field "$f" status))"
+  set_field "$f" status local
+  printf '%s ("%s") stays in %s\n' "$id" "$(field "$f" title)" "$name"
+}
+
+# What a trial may be: a small wording change, so that undoing it is always safe and
+# its effect can be told apart. Text files only, at most 30 changed lines, one trial
+# per skill at a time.
+check_trial() { # name
+  local name="$1" f n
+  [ "$(auto_level "$name")" = try ] || die "trials are off for $name (msl auto $name: $(auto_level "$name")). Show the user the change instead; after they agree, keep it without --trial"
+  while IFS= read -r f; do
+    [ -z "$f" ] || [ "$(field "$f" status)" != trial ] || die "$(field "$f" id) (\"$(field "$f" title)\") is still on trial for $name; one at a time, so its effect can be told apart. Settle it first: msl confirm $name $(field "$f" id), or msl undo $name $(field "$f" id)"
+  done <<EOF
+$(record_files "$name" changes)
+EOF
+  f="$(g diff --name-only mine "$(live_tree)" | grep -v -E '\.(md|markdown|txt)$' | tr '\n' ' ' || true)"
+  [ -z "$f" ] || die "a trial may only reword text files; this one also changes: $f. Show the user the change instead; after they agree, keep it without --trial"
+  n="$(g diff --numstat mine "$(live_tree)" | awk '{ n += $1 + $2 } END { print n + 0 }')"
+  [ "$n" -le 30 ] || die "a trial is a small wording change (30 changed lines at most); this one changes $n. Show the user the change instead; after they agree, keep it without --trial"
+}
+
 # ------------------------------------------------------------------ share ---
 # What could go back to where a skill came from, and a record of what did. msl
 # itself sends nothing and needs no network: it says what there is to send (changes
@@ -1642,6 +1776,16 @@ EOF
     printf '  %s: your last live edits (saved %s) are no longer in the folder, probably overwritten by an update or reinstall. Preview: msl diff %s --saved. Bring back: msl restore %s\n' \
       "$name" "$(g log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' refs/stash)" "$name" "$name"
   fi
+  while IFS= read -r l; do
+    [ -z "$l" ] || [ "$(field "$l" status)" != trial ] || printf '  %s: %s ("%s") is on trial since %s. If it works: msl confirm %s %s. If not: msl undo %s %s\n' \
+      "$name" "$(field "$l" id)" "$(field "$l" title)" "$(field "$l" at | cut -c1-10)" "$name" "$(field "$l" id)" "$name" "$(field "$l" id)"
+  done <<EOF
+$(record_files "$name" changes)
+EOF
+  if [ "$(auto_level "$name")" != off ]; then
+    l="$(readiness "$name" | grep -c . || true)"
+    [ "$l" = 0 ] || printf '  %s: worth refining now (%s reason(s)). What and why: msl refine %s\n' "$name" "$l" "$name"
+  fi
   if replay_waiting "$name"; then
     printf '  %s: an upstream update is waiting. %s\n' "$name" "$(replay_where "$name")"
   elif has_upstream && ! upstream_taken; then
@@ -1702,11 +1846,11 @@ status_json() { # [name]
     state="$(skill_state "$name")"
     edits=0; [ "$state" != changed ] || { autosave; edits=1; }
     ver="$(current_version)"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$(skill_name "$name")" "$(meta_get "$name" kind)" \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$(skill_name "$name")" "$(meta_get "$name" kind)" \
       "$ver" "$edits" "$state" "$(count_open "$name")" "$PRIMARY" "$(meta_links "$name" | tr '\n' '\037')" \
       "$(meta_get "$name" source_url)" "$(meta_get "$name" source_path)" "$(if has_upstream; then base_rev; fi)" \
-      "$(if replay_waiting "$name"; then echo 1; else echo 0; fi)" "$(rs_get "$name" current)"
-  done | tsv_json skill name kind version live_edits:b state open:n path links:l source_url source_path base update_pending:b update_stopped_at
+      "$(if replay_waiting "$name"; then echo 1; else echo 0; fi)" "$(rs_get "$name" current)" "$(auto_level "$name")" "$(readiness "$name" | tr '\n' '\037')"
+  done | tsv_json skill name kind version live_edits:b state open:n path links:l source_url source_path base update_pending:b update_stopped_at auto ready:l
   printf '}\n'
 }
 
@@ -1837,6 +1981,16 @@ EOF
     printf 'no conversation copied (only one msl can identify: Claude Code, or --session FILE); the entry text is the record\n'
   fi
   queue_hook feedback "$name" "$id"
+  # A complaint about a change on trial takes that change back, as promised.
+  if [ -n "$change" ] && [ "$(field "$(change_file "$name" "$change")" status)" = trial ]; then
+    if [ "$(skill_state "$name")" = clean ]; then
+      printf '%s was on trial, and this complaint is about it:\n' "$change"
+      cmd_revert "$name" "$change"
+    else
+      printf '%s is on trial and this complaint is about it. Undo it once the live edits are kept or discarded: msl undo %s %s\n' "$change" "$name" "$change"
+    fi
+  fi
+  auto_note "$name"
 }
 
 feedback_list() { # [name] [--all] [--json]
@@ -1954,14 +2108,15 @@ cmd_diff() {
 
 # Keep the live edits as the next version.
 cmd_keep() { # name -m summary [--why reason] [--fixes ids]
-  local name="${1:-}" msg="" fixes="" why="" state v cid
-  [ -n "$name" ] || die "usage: msl keep <name> -m <summary> [--why <reason>] [--fixes fb-…,fb-…]"
+  local name="${1:-}" msg="" fixes="" why="" state v cid trial=0
+  [ -n "$name" ] || die "usage: msl keep <name> -m <summary> [--why <reason>] [--fixes fb-…,fb-…] [--trial]"
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
       -m) need "$@"; msg="$2"; shift ;;
       --why) need "$@"; why="$2"; shift ;;
       --fixes) need "$@"; fixes="$2"; shift ;;
+      --trial) trial=1 ;;
       *) die "keep: unknown option $1" ;;
     esac
     shift
@@ -1981,11 +2136,16 @@ cmd_keep() { # name -m summary [--why reason] [--fixes ids]
   if [ "$(meta_get "$name" kind)" = plugin ]; then
     die "$name belongs to the plugin $(meta_get "$name" plugin): Claude Code replaces its folder with each plugin version, so a change kept there would not last (your edits are saved: msl restore $name). To change it for yourself, copy the folder to ~/.claude/skills/, track the copy (msl add <that folder>) and make the change there. To have it fixed for everyone: msl share $name"
   fi
+  if [ "$trial" = 1 ]; then
+    check_trial "$name"
+    [ -n "$why" ] || die "a trial needs its reason: --why \"<the behavior wanted, and why>\""
+  fi
   v="$(commit_version "$name" "$msg")" || version_failed "$name"
   [ -z "$fixes" ] || mark_applied "$fixes" "$v"
-  cid="$(new_change "$name" "$msg" "$v" "$(g rev-parse mine)" "$why" local "$fixes")"
+  cid="$(new_change "$name" "$msg" "$v" "$(g rev-parse mine)" "$why" "$([ "$trial" = 1 ] && echo trial || echo local)" "$fixes")"
   printf '%s kept for %s%s\n' "$v" "$name" "${fixes:+ (applied $fixes)}"
   printf 'recorded as change %s%s\n' "$cid" "$([ -n "$why" ] || printf ' (no reason given: add --why "<reason>" next time, so a later update can re-apply it)')"
+  [ "$trial" = 0 ] || printf '%s is on trial: tell the user what changed. A complaint that names it (msl feedback add %s --change %s …) undoes it; if it works for them: msl confirm %s %s\n' "$cid" "$name" "$cid" "$name" "$cid"
 }
 
 cmd_discard() {
@@ -2899,6 +3059,8 @@ cmd_refine() { # name [--json]
     printf '"skill":"%s","version":"%s","state":"%s","update_pending":%s,"update_stopped_at":"%s","path":' "$name" "$ver" "$state" \
       "$(if replay_waiting "$name"; then echo true; else echo false; fi)" "$(rs_get "$name" current)"
     printf '%s\n' "$PRIMARY" | tsv_json p | sed 's/^\[{"p"://; s/}\]$//'
+    printf ',"auto":"%s","ready":' "$(auto_level "$name")"
+    printf '%s\n' "$(readiness "$name" | tr '\n' '\037')" | tsv_json r:l | sed 's/^\[{"r"://; s/}\]$//'
     printf ',"feedback":['
     while IFS= read -r f; do
       [ -z "$f" ] || [ "$(field "$f" status)" != open ] || files="$files$f$NL"
@@ -2940,6 +3102,8 @@ EOF
   if [ "$open" = 0 ]; then
     printf 'Nothing is open. Refine only if the user names a change they want.\n'
   fi
+  notes="$(readiness "$name")"
+  [ -z "$notes" ] || printf 'What calls for a change now:\n%s\n' "$(printf '%s\n' "$notes" | sed 's/^/  - /')"
   printf 'Group open entries that are the same complaint: msl problem add %s -t "<complaint>" --want "<behavior wanted>" --entries <fb-ids>\n' "$name"
   printf 'Propose the smallest edit and show it to the user. After they approve: edit the files in the folder above,\n'
   printf 'check with: msl diff %s, then: msl keep %s -m "<what changed>" --why "<the behavior wanted, and why>" --fixes <fb-ids>\n' "$name" "$name"
@@ -2982,7 +3146,7 @@ main() {
   local cmd="${1:-help}"
   [ $# -eq 0 ] || shift
   case "$cmd" in
-    init|add|link|remove|status|path|source|feedback|problem|changes|refine|share|diff|keep|discard|restore|history|undo|revert|rollback|update|git) ;;
+    init|add|link|remove|status|path|source|auto|confirm|feedback|problem|changes|refine|share|diff|keep|discard|restore|history|undo|revert|rollback|update|git) ;;
     version|--version|help|-h|--help) ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -3009,6 +3173,8 @@ main() {
     problem) cmd_problem "$@" ;;
     share) cmd_share "$@" ;;
     source) cmd_source "$@" ;;
+    auto) cmd_auto "$@" ;;
+    confirm) cmd_confirm "$@" ;;
     update) cmd_update "$@" ;;
     git) cmd_git "$@" ;;
     version|--version) echo "$MSL_VERSION" ;;
