@@ -350,8 +350,9 @@ has "refine shows the changes so far" "$out" "c1    v2     local     Correctness
 has "refine asks for the reason when keeping" "$out" '--why "<the behavior wanted, and why>"'
 out="$(msl refine rev --json)"
 check "refine --json is valid JSON" json_ok <<<"$out"
-has "refine --json has the problem states" "$out" '"problem_states":[{"id":"p1","state":"regressed","open":1,"applied":2,"declined":0}]'
-has "refine --json has the change outcomes" "$out" '"change_outcomes":[{"id":"c1","outcome":"regressed"'
+has "refine --json says the state of each problem, in the problem" "$out" '"title":"Correctness buried under nits"' 
+has "with its counts" "$out" '"state":"regressed","open":1,"applied":2,"declined":0'
+has "refine --json says how each change went, in the change" "$out" '"outcome":"regressed","outcome_detail":"1 open complaint(s) since"'
 has "refine --json has the open feedback" "$out" "\"id\":\"$r3\""
 check "changes --json is valid JSON" json_ok <<<"$(msl changes rev --json)"
 check "problem list --json is valid JSON" json_ok <<<"$(msl problem list rev --json)"
@@ -721,6 +722,80 @@ has "and update records it" "$(msl update plug)" "plug updated to upstream 1.1.0
 has "the plugin's folder holds the plugin's text" "$(cat "$pc/1.1.0/skills/plug/SKILL.md")" "Plugin two."
 has "feedback survives the plugin update" "$(msl feedback list plug)" "Wrong thing"
 
+echo "update by replay: files in the way, going back, recovery"
+rb="$HOME/.agents/skills/rb"
+rbfiles() { # rule-line notes-line
+  printf -- '---\nname: rb\ndescription: test skill rb\n---\n\n# rb\n\n%s\n\n## Steps\n\nStep one.\n\n## Sample\n\n<<<<<<< HEAD\nshown on purpose\n>>>>>>> branch\n' "$1" > "$rb/SKILL.md"
+  [ -z "${2:-}" ] || printf '%s\n' "$2" > "$rb/notes.md"
+}
+mkdir -p "$rb"; rbfiles "Be brief." "Notes one."
+lock rb b1b1b1b1b1b1
+msl add rb >/dev/null
+rf="$(echo x | msl feedback add rb -t "notes are noise" | awk 'NR == 1 { print $1 }')"
+rm "$rb/notes.md"; msl keep rb -m "drop notes" --why "The notes file is noise" --fixes "$rf" >/dev/null
+rbfiles "Be brief, always."; msl keep rb -m "always" --why "It forgot sometimes" >/dev/null
+# upstream: edits the file one change deletes, and the line the other edits.
+rbfiles "Be short." "Notes two."
+lock rb b2b2b2b2b2b2
+out="$(msl update rb --no-fetch)"
+has "a deleted file upstream changed is named as such" "$out" "notes.md: your change deletes this file, and the new upstream changed it"
+has "continuing with nothing carried over is refused" "$(msl update rb --continue 2>&1 || true)" "nothing of c1 (\"drop notes\") was carried over"
+rm "$HOME/.meta-skill-loop/skills/rb/merge/notes.md"
+out="$(msl update rb --continue)"
+has "deleting it keeps the change" "$out" 'c1 ("drop notes"): rewritten'
+has "the next change stops in turn" "$out" 'SKILL.md: both changed the same lines'
+mw="$HOME/.meta-skill-loop/skills/rb/merge"
+awk '/^<<<<<<< HEAD$/ && !done { skip = 1; next } skip && /^=======/ { next } skip && /^>>>>>>> / { skip = 0; done = 1; print "Be short, always."; next } !skip' "$mw/SKILL.md" > "$HOME/x" && mv "$HOME/x" "$mw/SKILL.md"
+out="$(msl update rb --continue)"
+has "marker lines the skill shows on purpose are not in the way" "$out" 'c2 ("always"): rewritten'
+out="$(msl update rb --apply)"
+has "the update applies" "$out" "v4: rb now runs upstream b2b2b2b2b2b2 with your changes (rewrote c1, c2)"
+check "the deleted file stays deleted" test ! -f "$rb/notes.md"
+has "the sample lines are still in the skill" "$(cat "$rb/SKILL.md")" "<<<<<<< HEAD"
+# Going back across the update: the records go back with it.
+msl undo rb >/dev/null
+has "after undoing the update a change can still be undone on its own" "$(msl undo rb c2)" 'c2 ("always") undone'
+has "its history line names the change" "$(msl history rb)" "undid c2: always"
+has "which removes just that change" "$(cat "$rb/SKILL.md")" "Be brief."
+msl undo rb >/dev/null   # bring c2 back
+out="$(msl update rb --no-fetch)"
+has "updating again replays the named changes, not one block" "$out" 'c1 ("drop notes"): does not fit the new text'
+msl update rb --abort >/dev/null
+# Undoing a rollback that crossed an update restores the base too.
+msl update rb --no-fetch >/dev/null; rm "$mw/notes.md"; msl update rb --continue >/dev/null
+awk '/^<<<<<<< HEAD$/ && !done { skip = 1; next } skip && /^=======/ { next } skip && /^>>>>>>> / { skip = 0; done = 1; print "Be short, always."; next } !skip' "$mw/SKILL.md" > "$HOME/x" && mv "$HOME/x" "$mw/SKILL.md"
+msl update rb --continue >/dev/null; msl update rb --apply >/dev/null
+rbv="$(version_of rb)"
+msl rollback rb v3 --yes >/dev/null
+has "after a rollback across the update the base is the old upstream" "$(msl status rb --json)" '"base":"b1b1b1b1b1b1"'
+has "undoing that rollback" "$(msl undo rb)" "now has the content of $rbv"
+has "restores the newer base" "$(msl status rb --json)" '"base":"b2b2b2b2b2b2"'
+lacks "and nothing is reported as not taken" "$(msl status rb)" "not in your version yet"
+# --covered: the new upstream does what the change was for. --skip: you no longer want it.
+rbfiles "Always be short." "Notes two."
+lock rb b3b3b3b3b3b3
+msl update rb --no-fetch >/dev/null
+has "covered records the change as taken by the author" "$(msl update rb --covered 2>&1)" 'c2 ("always"): no longer needed, the new upstream covers it'
+check "as adopted" grep -q '^status: adopted$' "$HOME/.meta-skill-loop/skills/rb/changes/c2.md"
+rbfiles "Always be short." "Notes three."
+lock rb b4b4b4b4b4b4
+msl update rb --no-fetch >/dev/null
+out="$(msl update rb --skip)"
+has "skip gives a change up and reopens what it fixed" "$out" "reopened $rf"
+check "the entry is open again" grep -q '^status: open$' "$HOME/.meta-skill-loop/skills/rb/feedback/$rf.md"
+has "with nothing of yours left it says so plainly" "$out" "rb now runs upstream b4b4b4b4b4b4 (gave up c1)"
+# Recovery: a deleted or half-prepared worktree is not in the way.
+echo "Mine again." >> "$rb/SKILL.md"; msl keep rb -m "again" --why "needed" >/dev/null
+rbfiles "Always be short!" "Notes three."
+lock rb b5b5b5b5b5b5
+msl update rb --no-fetch --review >/dev/null
+rm -rf "$mw"
+has "a worktree deleted by hand is not in the way" "$(msl update rb --no-fetch --review 2>&1)" "Ready for review"
+sed '/^ready: /d' "$HOME/.meta-skill-loop/skills/rb/replay" > "$HOME/x" && mv "$HOME/x" "$HOME/.meta-skill-loop/skills/rb/replay"
+lacks "a half-prepared update is not reported as waiting" "$(msl status rb)" "is waiting"
+out="$(msl update rb --no-fetch -m "took the new tone" 2>&1)"
+has "and the next update starts clean, with its summary kept" "$(msl history rb)" "took upstream b5b5b5b5b5b5; took the new tone"
+
 echo "update by replay: edits from before changes were recorded"
 lg="$HOME/.agents/skills/legacy"
 skill "$lg" legacy "Line one.
@@ -752,6 +827,9 @@ has "records that don't add up fall back to one block" "$out" "your earlier edit
 out="$(cat "$lg/SKILL.md")"
 if grep -qF -- "Line one, mine." <<<"$out" && grep -qF -- "More of mine." <<<"$out" && grep -qF -- "test skill legacy, improved" <<<"$out"; then ok "and still nothing is lost"; else bad "and still nothing is lost" "$out"; fi
 has "the changes it replaced say so" "$(msl changes legacy)" "carried on as part of a later change"
+has "a folded change points at the block that carries it" "$(msl undo legacy c1 2>&1 || true)" "undo that one instead: msl undo legacy c3"
+check "changes --json is valid with folded changes" json_ok <<<"$(msl changes legacy --json)"
+has "and carries each outcome in the change" "$(msl changes legacy --json)" '"folded_into":"c3"' 
 
 echo "send upstream: the patch carries binary files; a PR starts from upstream, not the fork"
 skill "$HOME/.agents/skills/assets" assets "Use the logo."

@@ -107,7 +107,8 @@ need() { if [ $# -lt 2 ] || [ -z "$2" ]; then die "$1 needs a value"; fi; }
 # One line, no tabs: titles and summaries end up in headers and tab-separated lists.
 oneline() { printf '%s' "$1" | tr '\t\n\r' '   ' | sed 's/^ *//; s/ *$//'; }
 
-field() { awk -v k="$2" 'index($0, k ": ") == 1 { print substr($0, length(k) + 3); exit }' "$1"; }
+# A `key: value` line's value. In a file with a header between --- lines, only the header is read.
+field() { awk -v k="$2" 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { exit } index($0, k ": ") == 1 { print substr($0, length(k) + 3); exit }' "$1"; }
 
 # Set `key: value` in a feedback file's frontmatter (added if absent), or delete it (no value).
 set_field() { # file key [value]
@@ -169,7 +170,11 @@ tsv_json() {
 # "body" is the text below the header; "sections" maps each "## Heading" in it to its text.
 records_json() {
   [ $# -gt 0 ] || return 0
-  awk "$JSON_ESC"'
+  awk -v extra="${REC_EXTRA:-}" "$JSON_ESC"'
+    BEGIN {
+      # Fields worked out by msl for a record, by id: "id TAB json members".
+      if (extra != "") while ((getline line < extra) > 0) { i = index(line, "\t"); more[substr(line, 1, i - 1)] = substr(line, i + 1) }
+    }
     # Lines a..b of an array as one JSON string, without blank lines at either end.
     function text(arr, n,   a, b, i, o) {
       a = 1; b = n
@@ -203,10 +208,11 @@ records_json() {
       endsec()
       secs = ""
       for (i = 1; i <= nsec; i++) secs = secs (i > 1 ? "," : "") "\"" esc(sorder[i]) "\":\"" stext[sorder[i]] "\""
+      if (rid in more) hdr = hdr (hdr == "" ? "" : ",") more[rid]
       printf "%s{%s%s\"body\":\"%s\",\"sections\":{%s}}", (n++ ? "," : ""), hdr, (hdr == "" ? "" : ","), text(bl, nb), secs
     }
     FNR == 1 {
-      flush(); seen = 1; fm = ($0 == "---"); hdr = sec = ""; nb = ns = nsec = 0
+      flush(); seen = 1; fm = ($0 == "---"); hdr = sec = rid = ""; nb = ns = nsec = 0
       split("", stext); split("", sorder)
       if (fm) next
     }
@@ -214,6 +220,7 @@ records_json() {
     fm {
       i = index($0, ": ")
       if (i > 1) hdr = hdr (hdr == "" ? "" : ",") "\"" esc(substr($0, 1, i - 1)) "\":\"" esc(substr($0, i + 2)) "\""
+      if (substr($0, 1, 4) == "id: ") rid = substr($0, 5)
       next
     }
     {
@@ -223,6 +230,25 @@ records_json() {
       else if (sec != "") sl[++ns] = $0
     }
     END { flush() }' "$@"
+}
+
+# Record files named on stdin (one per line) as JSON objects. For changes and
+# problems, each object also says how it went: a change has "outcome" and
+# "outcome_detail"; a problem has "state" and its entry counts.
+records_of() { # feedback|changes|problems name
+  local f extra=""
+  case "$1" in
+    changes) extra="$(mktemp)"
+      change_outcomes "$2" | awk -F '\t' "$JSON_ESC"'{ printf "%s\t\"outcome\":\"%s\",\"outcome_detail\":\"%s\"\n", $1, $2, esc($3) }' > "$extra" ;;
+    problems) extra="$(mktemp)"
+      problem_states "$2" | awk -F '\t' '{ printf "%s\t\"state\":\"%s\",\"open\":%d,\"applied\":%d,\"declined\":%d\n", $1, $2, $3, $4, $5 }' > "$extra" ;;
+  esac
+  set --
+  while IFS= read -r f; do [ -z "$f" ] || set -- "$@" "$f"; done
+  REC_EXTRA="$extra"
+  records_json "$@"
+  REC_EXTRA=""
+  [ -z "$extra" ] || rm -f "$extra"
 }
 
 json_head() { printf '{"msl":"%s","format":%s,' "$MSL_VERSION" "$MSL_FORMAT"; }
@@ -584,7 +610,7 @@ g() {
 }
 
 # git in a pending-merge worktree
-gw() { local d="$1"; shift; git -C "$d" -c user.name=meta-skill-loop -c user.email=msl@localhost "$@"; }
+gw() { local d="$1"; shift; git -C "$d" -c user.name=meta-skill-loop -c user.email=msl@localhost -c core.autocrlf=false -c core.quotepath=false "$@"; }
 
 use_skill() {
   local p
@@ -629,7 +655,15 @@ latest_upstream_rev() { upstream_revs | sed -n 1p; }
 base_commit() { # [version or commit, default: your current version]
   local c="${1:-mine}" b
   b="$(g log -1 --format=%B "$c" | awk '/^Base: / { b = $2 } END { if (b != "") print b }')"
-  if [ -n "$b" ] && g cat-file -e "$b^{commit}" 2>/dev/null; then printf '%s\n' "$b"; else g merge-base "$c" upstream; fi
+  if [ -n "$b" ] && g cat-file -e "$b^{commit}" 2>/dev/null; then printf '%s\n' "$b"; else g merge-base "$c" upstream 2>/dev/null || true; fi
+}
+# Did this version change which upstream your version is built on (an update, or
+# going back across one)? Such a version is undone as a whole, by going back.
+moved_base() { # version or commit
+  has_upstream || return 1
+  [ "$(g rev-list --parents -n 1 "$1" | wc -w | tr -d ' ')" -le 2 ] || return 0
+  g rev-parse -q --verify "$1^" >/dev/null 2>&1 || return 1
+  [ "$(base_commit "$1")" != "$(base_commit "$1^")" ]
 }
 # Is the newest recorded upstream the one your version is built on?
 upstream_taken() { [ "$(base_commit)" = "$(g rev-parse upstream)" ]; }
@@ -774,7 +808,8 @@ merge_dir() { printf '%s\n' "$(skill_dir "$1")/merge"; }
 drop_merge() { # name
   local wt
   wt="$(merge_dir "$1")"
-  rm -f "$(replay_file "$1")"
+  rm -f "$(replay_file "$1")" "$(conflicts_file "$1")"
+  g worktree prune   # a worktree whose folder was deleted by hand is forgotten here
   [ -d "$wt" ] || return 0
   g worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
   g worktree prune
@@ -866,7 +901,9 @@ session_file() {
 # ------------------------------------------------------------- the record ---
 # Besides feedback entries, each skill has:
 #   changes/cN.md    one per kept change: what it was, why, and how it went
-#                    (status: local | trial | offered | adopted | undone)
+#                    (status: local | trial | offered: part of your version;
+#                     adopted: the author's version has it now; undone;
+#                     folded: carried on inside a later change, see folded_into)
 #   problems/pN.md   a named group of entries: one complaint seen several times,
 #                    with the behavior wanted instead
 # An entry points at its problem (`problem: p1`) or at a change it complains about
@@ -914,16 +951,18 @@ next_record_id() { # name changes|problems prefix
 }
 
 # Record a kept change. Prints its id.
-new_change() { # name title version commit why [status]
+new_change() { # name title version commit why [status] [fixes: fb ids, or "none"]
   local id f
   id="$(next_record_id "$1" changes c)"
   f="$(change_file "$1" "$id")"
   mkdir -p "$(dirname "$f")"
   {
-    printf -- '---\nid: %s\nskill: %s\ntitle: %s\nversion: %s\nat: %s\nstatus: %s\ncommit: %s\n---\n' \
-      "$id" "$1" "$2" "$3" "$(now)" "${6:-local}" "$4"
+    printf -- '---\nid: %s\nskill: %s\ntitle: %s\nversion: %s\nat: %s\nstatus: %s\n' "$id" "$1" "$2" "$3" "$(now)" "${6:-local}"
+    [ -z "${7:-}" ] || printf 'fixes: %s\n' "$7"
+    printf 'commit: %s\n---\n' "$4"
     [ -z "$5" ] || printf '%s\n' "$5"
   } > "$f"
+  g update-ref "refs/msl/changes/$id" "$4" 2>/dev/null || true
   printf '%s\n' "$id"
 }
 
@@ -941,6 +980,37 @@ EOF
 }
 
 is_active() { case "$1" in local|trial|offered) return 0 ;; esac; return 1; }
+
+# The feedback a change fixed: what its record names, else (records from before that
+# was written down) the entries fixed in the version that made it.
+change_fixes() { # name id
+  local f v
+  f="$(change_file "$1" "$2")"
+  if grep '^fixes: ' "$f" >/dev/null; then
+    v="$(field "$f" fixes)"
+    [ "$v" = none ] || printf '%s\n' "$v" | tr ',' '\n'
+  else
+    fixed_in "$1" "$(field "$f" version)"
+  fi
+  return 0
+}
+
+# A change is applied by one commit, made for the upstream your version is built on.
+# When that upstream changes (an update, or going back across one) the commit for the
+# other upstream is kept beside it (commit.<upstream>), so going back finds it again.
+short() { printf '%s' "$1" | cut -c1-12; }
+set_realization() { # file new-commit old-base
+  [ -z "$3" ] || set_field "$1" "commit.$(short "$3")" "$(field "$1" commit)"
+  set_field "$1" commit "$2"
+}
+swap_realization() { # file old-base new-base: use the commit kept for new-base, if there is one
+  local alt
+  alt="$(field "$1" "commit.$(short "$3")")"
+  [ -n "$alt" ] || return 0
+  set_field "$1" "commit.$(short "$2")" "$(field "$1" commit)"
+  set_field "$1" commit "$alt"
+  set_field "$1" "commit.$(short "$3")"
+}
 
 # Changes that are part of your version right now, in the order they were made.
 active_changes() { # name
@@ -970,12 +1040,13 @@ revive_change() { # name id: it is part of your version again
   set_field "$f" was
   set_field "$f" ended
   set_field "$f" adopted_in
+  set_field "$f" folded_into
 }
 
 # After a version that went back in history (undo, rollback): each change is active
 # exactly if it was at the version now restored. $2: the restored version's number,
 # $3: the new version that did it.
-settle_changes() { # name restored-number new-version
+settle_changes() { # name restored-number new-version [old-base new-base]
   local f v e st
   while IFS= read -r f; do
     [ -n "$f" ] || continue
@@ -986,6 +1057,7 @@ settle_changes() { # name restored-number new-version
       # Ended (undone, adopted by upstream, folded into a block) after the restored version.
       case "$e" in v[0-9]*) [ "${e#v}" -le "$2" ] || revive_change "$1" "$(field "$f" id)" ;; esac
     fi
+    if [ -n "${4:-}" ] && [ "$4" != "${5:-}" ]; then swap_realization "$f" "$4" "$5"; fi
   done <<EOF
 $(record_files "$1" changes)
 EOF
@@ -1148,9 +1220,9 @@ EOF
     printf '%s\t%s\n' "$(meta_get "$name" source_url)" "$spath" | tsv_json source_url source_path | sed 's/^\[{//; s/}\]$/,/'
     printf '"changes":['
     files="$mine$offered"
-    [ -z "$files" ] || printf '%s' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    [ -z "$files" ] || printf '%s' "$files" | records_of changes "$name"
     printf '],"feedback":['
-    [ -z "$open" ] || printf '%s' "$open" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    [ -z "$open" ] || printf '%s' "$open" | records_of feedback "$name"
     printf ']}\n'
     return 0
   fi
@@ -1570,7 +1642,7 @@ EOF
     printf '  %s: your last live edits (saved %s) are no longer in the folder, probably overwritten by an update or reinstall. Preview: msl diff %s --saved. Bring back: msl restore %s\n' \
       "$name" "$(g log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' refs/stash)" "$name" "$name"
   fi
-  if [ -d "$(merge_dir "$name")" ]; then
+  if replay_waiting "$name"; then
     printf '  %s: an upstream update is waiting. %s\n' "$name" "$(replay_where "$name")"
   elif has_upstream && ! upstream_taken; then
     printf '  %s: upstream %s is recorded but not in your version yet. See it: msl update %s --check. Take it: msl update %s\n' "$name" "$(latest_upstream_rev)" "$name" "$name"
@@ -1630,11 +1702,11 @@ status_json() { # [name]
     state="$(skill_state "$name")"
     edits=0; [ "$state" != changed ] || { autosave; edits=1; }
     ver="$(current_version)"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$(skill_name "$name")" "$(meta_get "$name" kind)" \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$(skill_name "$name")" "$(meta_get "$name" kind)" \
       "$ver" "$edits" "$state" "$(count_open "$name")" "$PRIMARY" "$(meta_links "$name" | tr '\n' '\037')" \
       "$(meta_get "$name" source_url)" "$(meta_get "$name" source_path)" "$(if has_upstream; then base_rev; fi)" \
-      "$([ -d "$(merge_dir "$name")" ] && echo 1 || echo 0)"
-  done | tsv_json skill name kind version live_edits:b state open:n path links:l source_url source_path base update_pending:b
+      "$(if replay_waiting "$name"; then echo 1; else echo 0; fi)" "$(rs_get "$name" current)"
+  done | tsv_json skill name kind version live_edits:b state open:n path links:l source_url source_path base update_pending:b update_stopped_at
   printf '}\n'
 }
 
@@ -1787,7 +1859,7 @@ EOF
     json_head; printf '"feedback":['
     if [ -n "$files" ]; then
       # One awk over every file, whatever their number; paths may contain spaces.
-      printf '%s' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+      printf '%s' "$files" | records_of feedback ""
     fi
     printf ']}\n'
     return 0
@@ -1853,7 +1925,7 @@ cmd_diff() {
       g diff mine refs/stash ;;
     --merge)
       wt="$(merge_dir "$name")"
-      [ -d "$wt" ] || die "no update is waiting for $name"
+      replay_waiting "$name" || die "no update is waiting for $name"
       printf '# your version %s -> what the update would make it (live folder unchanged)\n' "$(current_version)"
       stage git -C "$wt"
       git -C "$wt" diff --cached mine ;;
@@ -1911,7 +1983,7 @@ cmd_keep() { # name -m summary [--why reason] [--fixes ids]
   fi
   v="$(commit_version "$name" "$msg")" || version_failed "$name"
   [ -z "$fixes" ] || mark_applied "$fixes" "$v"
-  cid="$(new_change "$name" "$msg" "$v" "$(g rev-parse mine)" "$why")"
+  cid="$(new_change "$name" "$msg" "$v" "$(g rev-parse mine)" "$why" local "$fixes")"
   printf '%s kept for %s%s\n' "$v" "$name" "${fixes:+ (applied $fixes)}"
   printf 'recorded as change %s%s\n' "$cid" "$([ -n "$why" ] || printf ' (no reason given: add --why "<reason>" next time, so a later update can re-apply it)')"
 }
@@ -2033,13 +2105,14 @@ cmd_revert() { # name vN|cN
     c[0-9]*)
       require_change "$name" "$target"
       cid="$target"; f="$(change_file "$name" "$cid")"
+      [ "$(field "$f" status)" != folded ] || die "$cid is carried on as part of $(field "$f" folded_into) since $(field "$f" ended); undo that one instead: msl undo $name $(field "$f" folded_into)"
       is_active "$(field "$f" status)" || die "$cid is not part of $name's current version (it is $(field "$f" status)); nothing to undo"
       commit="$(field "$f" commit)"; target="$(field "$f" version)"; label="$cid (\"$(field "$f" title)\")" ;;
     *)
       require_version "$target" "$name"
       g merge-base --is-ancestor "$target" mine || die "$target is not in the history of the current version"
-      [ "$(g rev-list --parents -n 1 "$target" | wc -w | tr -d ' ')" -le 2 ] \
-        || die "$target took an upstream update, and versions were made on top of it since. Undo those first, or go back to the version before it: msl rollback $name <vN>"
+      ! moved_base "$target" \
+        || die "$target took (or went back across) an upstream update, and versions were made on top of it since. Undo those first, or go back to the version before it: msl rollback $name <vN>"
       [ "$target" != v1 ] || die "v1 is where the history starts; nothing to revert"
       cid="$(change_of_version "$name" "$target")"
       if [ -n "$cid" ] && [ "$(field "$(change_file "$name" "$cid")" status)" = undone ]; then
@@ -2060,8 +2133,13 @@ cmd_revert() { # name vN|cN
   if [ "$(g write-tree)" = "$(mine_tree)" ]; then
     die "nothing of $label is left in the current version of $name; there is nothing to undo"
   fi
-  ids="$(fixed_in "$name" "$target" | tr '\n' ' ')"
-  v="$(commit_version "$name" "reverted $target")" || { checkout_mine; version_failed "$name"; }
+  if [ -n "$cid" ]; then
+    ids="$(change_fixes "$name" "$cid" | tr '\n' ' ')"
+    v="$(commit_version "$name" "undid $cid: $(field "$(change_file "$name" "$cid")" title)")" || { checkout_mine; version_failed "$name"; }
+  else
+    ids="$(fixed_in "$name" "$target" | tr '\n' ' ')"
+    v="$(commit_version "$name" "reverted $target")" || { checkout_mine; version_failed "$name"; }
+  fi
   # shellcheck disable=SC2086
   reopen $ids
   if [ -n "$cid" ] && is_active "$(field "$(change_file "$name" "$cid")" status)"; then
@@ -2090,10 +2168,13 @@ cmd_undo() { # name [vN]
     [ "$(skill_state "$name")" != changed ] || die "$name is at v1, where its history starts. To drop the edits you haven't kept: msl discard $name"
     die "$name is at v1, where its history starts; there is nothing to undo"
   fi
-  if [ "$(g rev-list --parents -n 1 mine | wc -w | tr -d ' ')" -gt 2 ]; then
+  if [ "$(g rev-parse 'mine^{tree}')" = "$(g rev-parse 'mine^^{tree}' 2>/dev/null || true)" ]; then
+    die "$cur changed nothing in the skill itself, so there is nothing to undo. An earlier change: msl undo $name <cN> (msl changes $name)"
+  fi
+  if moved_base mine; then
     prev="$(version_at 'mine^1')"
     [ -n "$prev" ] || die "can't find the version before $cur (msl history $name)"
-    printf '%s took an upstream update; undoing it by going back to %s.\n' "$cur" "$prev"
+    printf '%s changed the upstream your version is built on; undoing it by going back to %s.\n' "$cur" "$prev"
     cmd_rollback "$name" "$prev" --yes
   else
     cmd_revert "$name" "$cur"
@@ -2102,7 +2183,7 @@ cmd_undo() { # name [vN]
 
 # Go back to a version: its content becomes the next version.
 cmd_rollback() { # name vN [--yes]
-  local name="${1:-}" target="${2:-}" yes=0 v ids base=""
+  local name="${1:-}" target="${2:-}" yes=0 v ids base="" was=""
   if [ -z "$name" ] || [ -z "$target" ]; then die "usage: msl rollback <name> <vN> [--yes]"; fi
   shift 2
   while [ $# -gt 0 ]; do
@@ -2113,7 +2194,7 @@ cmd_rollback() { # name vN [--yes]
   require_version "$target" "$name"
   g merge-base --is-ancestor "$target" mine || die "$target is not in the history of the current version"
   require_clean_for "$name"
-  if has_upstream; then base="$(base_commit "$target")"; fi
+  if has_upstream; then base="$(base_commit "$target")"; was="$(base_commit)"; fi
   if [ -n "$base" ] && [ "$base" != "$(base_commit)" ] && [ "$yes" = 0 ]; then
     printf 'Going back to %s also goes back to the upstream it was built on: an update was taken after it. (msl update %s takes the newer upstream again whenever you want.)\n' "$target" "$name"
     printf 'To undo just one of your changes instead: msl undo %s <cN>. To go ahead: add --yes.\n' "$name"
@@ -2125,7 +2206,7 @@ cmd_rollback() { # name vN [--yes]
   v="$(commit_version "$name" "rolled back to $target" "$base")" || { checkout_mine; version_failed "$name"; }
   # shellcheck disable=SC2086
   reopen $ids
-  settle_changes "$name" "${target#v}" "$v"
+  settle_changes "$name" "${target#v}" "$v" "$was" "$base"
   printf '%s: %s now has the content of %s\n' "$v" "$name" "$target"
 }
 
@@ -2274,7 +2355,7 @@ cmd_source() {
   esac
   [ "$spath" != . ] || spath=""
   require_clean_for "$name"
-  [ ! -d "$(merge_dir "$name")" ] || die "an update of $name is waiting; finish or drop it first (msl update $name --abort)"
+  ! replay_waiting "$name" || die "an update of $name is waiting; finish or drop it first (msl update $name --abort)"
   meta_set "$name" kind git
   meta_set "$name" source_url "$url"
   if [ -n "$spath" ]; then meta_set "$name" source_path "$spath"; else meta_set "$name" source_path; fi
@@ -2302,7 +2383,7 @@ cmd_source() {
 
 update_one() {
   local name="${1:-}" mode="update" fetch=1 msg="" fixes="" review=0 kind state rev wt v id
-  [ -n "$name" ] || die "usage: msl update [<name>] [--check] [--review] | <name> --continue | --skip | --apply [-m summary] [--fixes ids] | --abort | --take-upstream"
+  [ -n "$name" ] || die "usage: msl update [<name>] [--check] [--review] | <name> --continue | --covered | --skip | --apply [-m summary] [--fixes ids] | --abort | --take-upstream"
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -2310,6 +2391,7 @@ update_one() {
       --check) mode="check" ;;
       --review) review=1 ;;
       --continue) mode="continue" ;;
+      --covered) mode="covered" ;;
       --skip) mode="skip" ;;
       --apply) mode="apply" ;;
       --abort) mode="abort" ;;
@@ -2327,14 +2409,14 @@ update_one() {
 
   case "$mode" in
     abort)
-      [ -d "$wt" ] || die "no update is waiting for $name"
+      replay_waiting "$name" || { drop_merge "$name"; die "no update is waiting for $name"; }
       drop_merge "$name"
       printf 'dropped the pending update; %s stays on %s (upstream %s still recorded, not taken)\n' "$name" "$(current_version)" "$(latest_upstream_rev)"
       return 0 ;;
     apply) update_apply "$name" "$msg" "$fixes"; return 0 ;;
-    continue|skip) replay_resume "$name" "$mode"; return 0 ;;
+    continue|covered|skip) replay_resume "$name" "$mode"; return 0 ;;
   esac
-  [ "$mode" = take ] || [ ! -d "$wt" ] || die "an update of $name is already waiting. $(replay_where "$name")"
+  [ "$mode" = take ] || ! replay_waiting "$name" || die "an update of $name is already waiting. $(replay_where "$name")"
 
   state="$(skill_state "$name")"
   [ "$state" != changed ] || { autosave; die "$name has live edits (saved); keep or discard them before updating"; }
@@ -2379,16 +2461,19 @@ update_one() {
   if [ "$mode" = take ]; then
     drop_merge "$name"
     v="$(take_upstream "$name" "took upstream $rev as-is (local refinements dropped)")" || version_failed "$name"
-    for id in $(active_changes "$name" | tr '\n' ' '); do end_change "$name" "$id" undone "$v"; done
+    for id in $(active_changes "$name" | tr '\n' ' '); do give_up_change "$name" "$id" "$v"; done
     printf '%s: %s now runs upstream %s as published; earlier versions stay in msl history\n' "$v" "$name" "$rev"
     return 0
   fi
   if ! has_refinements; then
-    v="$(take_upstream "$name" "took upstream $rev")" || version_failed "$name"
+    check_ids "$fixes" "$name"
+    v="$(take_upstream "$name" "took upstream $rev${msg:+; $msg}")" || version_failed "$name"
+    [ -z "$fixes" ] || mark_applied "$fixes" "$v"
     printf '%s: %s updated to upstream %s (you had no changes of your own to carry over)\n' "$v" "$name" "$rev"
     return 0
   fi
-  replay_start "$name" "$review"
+  check_ids "$fixes" "$name"
+  replay_start "$name" "$review" "$msg" "$fixes"
 }
 
 # ------------------------------------------------------- update by replay ---
@@ -2404,8 +2489,13 @@ update_one() {
 # for review (--apply). Progress is kept in a small state file, so each step is one
 # msl call.
 
+# The line git ends a section it could not combine with: ">>>>>>> <commit>...". Only
+# that is looked for, in the files git named: a skill may show <<<<<<< lines on purpose.
+CONFLICT_END='^>>>>>>> [0-9a-f]{7,40}([ .]|$)'
+
 replay_file() { printf '%s\n' "$(skill_dir "$1")/replay"; }
-rs_get() { field "$(replay_file "$1")" "$2"; }
+conflicts_file() { printf '%s\n' "$(skill_dir "$1")/replay.conflicts"; }
+rs_get() { [ -f "$(replay_file "$1")" ] || return 0; field "$(replay_file "$1")" "$2"; }
 rs_set() { # name key value
   local f tmp
   f="$(replay_file "$1")"; tmp="$(mktemp)"
@@ -2413,6 +2503,11 @@ rs_set() { # name key value
   mv "$tmp" "$f"
 }
 rs_add() { rs_set "$1" "$2" "$(printf '%s %s' "$(rs_get "$1" "$2")" "$3" | sed 's/^ *//')"; }
+
+# Is an update waiting: prepared, and not applied or dropped yet? A worktree left
+# behind by a command that was interrupted while preparing doesn't count; the next
+# update clears it away.
+replay_waiting() { [ -d "$(merge_dir "$1")" ] && [ "$(rs_get "$1" ready)" = 1 ]; }
 
 change_label() { # name id
   if [ "$2" = rest ]; then printf 'your earlier edits'
@@ -2436,21 +2531,27 @@ replay_where() { # name
   local cur
   cur="$(rs_get "$1" current)"
   if [ -n "$cur" ]; then
-    printf 'It stopped at %s: rewrite it in %s, then msl update %s --continue (or --skip, or --abort).' "$(change_label "$1" "$cur")" "$(tilde "$(merge_dir "$1")")" "$1"
+    printf 'It stopped at %s: rewrite it in %s, then msl update %s --continue (or --covered, --skip, --abort).' "$(change_label "$1" "$cur")" "$(tilde "$(merge_dir "$1")")" "$1"
   else
     printf 'It is ready for review: msl diff %s --merge, then msl update %s --apply (or --abort).' "$1" "$1"
   fi
 }
 
-replay_start() { # name review
+replay_start() { # name review msg fixes
   local name="$1" wt base todo id c ok=1 tip rest="" folded=""
   wt="$(merge_dir "$name")"
   base="$(base_commit)"
   todo="$(active_changes "$name" | tr '\n' ' ' | sed 's/ *$//')"
-  rm -f "$(replay_file "$name")"
-  g worktree add -q --detach "$wt" "$base" >/dev/null 2>&1 || die "could not prepare the update of $name in $(tilde "$wt")"
+  drop_merge "$name"   # whatever an interrupted update left behind
+  rs_set "$name" mine "$(g rev-parse mine)"
+  rs_set "$name" base "$base"
+  rs_set "$name" rev "$(latest_upstream_rev)"
+  rs_set "$name" review "$2"
+  rs_set "$name" msg "$3"
+  rs_set "$name" fixes "$4"
+  g worktree add -q --detach "$wt" "$base" >/dev/null 2>&1 || { drop_merge "$name"; die "could not prepare the update of $name in $(tilde "$wt")"; }
   # Do the recorded changes account for your whole version? Apply them to the upstream
-  # your version was based on and compare. Whatever they leave out (edits kept before
+  # your version is built on and compare. Whatever they leave out (edits kept before
   # changes were recorded one by one, or history rewritten since) is carried as one
   # more block, so nothing of yours is ever dropped by an update.
   for id in $todo; do
@@ -2466,19 +2567,39 @@ replay_start() { # name review
     rest="$(g commit-tree "$(mine_tree)" -p "$tip" -m rest)"
     todo="$(printf '%s rest' "$todo" | sed 's/^ *//')"
   fi
-  gw "$wt" checkout -q --detach upstream >/dev/null 2>&1 || die "could not prepare the update of $name"
-  rs_set "$name" mine "$(g rev-parse mine)"
-  rs_set "$name" rev "$(latest_upstream_rev)"
-  rs_set "$name" review "$2"
+  gw "$wt" checkout -q --detach upstream >/dev/null 2>&1 || { drop_merge "$name"; die "could not prepare the update of $name"; }
   rs_set "$name" todo "$todo"
   [ -z "$rest" ] || rs_set "$name" rest "$rest"
   [ -z "$folded" ] || rs_set "$name" folded "$folded"
+  rs_set "$name" ready 1
   printf '%s: upstream %s. Replaying your changes on it:\n' "$name" "$(latest_upstream_rev)"
   replay_run "$name"
 }
 
+# What stands in the way of a change, file by file, with what to do about each.
+# The files are remembered, so --continue checks exactly those.
+describe_conflicts() { # name
+  local wt path stages
+  wt="$(merge_dir "$1")"
+  gw "$wt" diff --name-only --diff-filter=U > "$(conflicts_file "$1")"
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    stages="$(gw "$wt" ls-files -u -- "$path" | awk '{ printf "%s", $3 }')"
+    case "$stages" in
+      12) printf '  %s: your change deletes this file, and the new upstream changed it. It is still there: delete it to keep your change.\n' "$path" ;;
+      13) printf '  %s: the new upstream deleted this file, and your change edits it. Your edited copy is there: delete it to follow upstream.\n' "$path" ;;
+      *)
+        if grep -E "$CONFLICT_END" "$wt/$path" >/dev/null 2>&1; then
+          printf '  %s: both changed the same lines. Resolve the <<<<<<< / >>>>>>> sections.\n' "$path"
+        else
+          printf '  %s: both changed this file and it can'"'"'t be combined as text. The folder has upstream'"'"'s: to keep yours, copy it over from %s.\n' "$path" "$(tilde "$PRIMARY")"
+        fi ;;
+    esac
+  done < "$(conflicts_file "$1")"
+}
+
 replay_run() { # name
-  local name="$1" wt todo id c new why
+  local name="$1" wt todo id c new why fid
   wt="$(merge_dir "$name")"
   while :; do
     todo="$(rs_get "$name" todo)"
@@ -2498,18 +2619,23 @@ replay_run() { # name
       continue
     fi
     rs_set "$name" current "$id"
-    printf '  %s: does not fit the new text\n' "$(change_label "$name" "$id")"
-    if [ "$id" = rest ]; then
-      why="edits made before changes were recorded one by one, or outside msl (see them: msl diff $name --upstream)"
-    else
+    printf '  %s: does not fit the new text\n\n' "$(change_label "$name" "$id")"
+    if [ "$id" != rest ]; then
       why="$(first_line "$(change_file "$name" "$id")")"
-      why="${why:-no reason was recorded; its title and the feedback it fixed say what it was for} (in full: msl changes $name $id)"
+      printf 'Why it exists: %s (in full: msl changes %s %s)\n' "${why:-no reason was recorded; its title and the feedback it fixed say what it was for}" "$name" "$id"
+    elif [ -n "$(rs_get "$name" folded)" ]; then
+      printf 'It carries these changes of yours as one block (their records no longer add up to your version):\n'
+      for fid in $(rs_get "$name" folded); do
+        why="$(first_line "$(change_file "$name" "$fid")")"
+        printf '  %s: %s\n' "$(change_label "$name" "$fid")" "${why:-no reason recorded}"
+      done
+    else
+      printf 'These are edits made before changes were recorded one by one, or outside msl. See them: msl diff %s --upstream\n' "$name"
     fi
-    printf '\nWhy it exists: %s\n' "$why"
-    printf 'Rewrite it for the new text. These files have <<<<<<< / >>>>>>> sections to resolve, in %s:\n' "$(tilde "$wt")"
-    git -C "$wt" diff --name-only --diff-filter=U | sed 's/^/  /'
+    printf 'In %s:\n' "$(tilde "$wt")"
+    describe_conflicts "$name"
     printf 'Make the result do what the change was for, then: msl update %s --continue\n' "$name"
-    printf 'If the new upstream text already covers it: msl update %s --skip. To leave everything as it was: msl update %s --abort\n' "$name" "$name"
+    printf 'The new upstream already does it: msl update %s --covered. You no longer want it: msl update %s --skip. Leave everything as it was: msl update %s --abort\n' "$name" "$name" "$name"
     printf 'The live skill is unchanged meanwhile.\n'
     return 0
   done
@@ -2522,51 +2648,71 @@ replay_run() { # name
   update_apply "$name" "" ""
 }
 
-replay_resume() { # name continue|skip
-  local name="$1" wt id new todo
+replay_resume() { # name continue|covered|skip
+  local name="$1" wt id new todo path
   wt="$(merge_dir "$name")"
-  [ -d "$wt" ] || die "no update is waiting for $name"
+  replay_waiting "$name" || die "no update is waiting for $name"
   id="$(rs_get "$name" current)"
   [ -n "$id" ] || die "the update of $name is not stopped at a change. $(replay_where "$name")"
   todo="$(rs_get "$name" todo)"
-  if [ "$2" = skip ]; then
-    gw "$wt" reset -q --hard >/dev/null 2>&1
-    rs_add "$name" skipped "$id"
-    printf '  %s: given up\n' "$(change_label "$name" "$id")"
-  else
-    if grep -rlE '^(<<<<<<<|>>>>>>>)( |$)' "$wt" --exclude-dir=.git >/dev/null 2>&1; then
-      die "unresolved <<<<<<< / >>>>>>> sections remain in $(tilde "$wt"); resolve them first"
-    fi
-    new="$(wt_commit "$wt" "$id")" || die "git could not record $id while updating $name; nothing was changed. Start over: msl update $name --abort"
-    if [ -n "$new" ]; then
-      rs_add "$name" rewritten "$id"; rs_set "$name" "at.$id" "$new"
-      printf '  %s: rewritten\n' "$(change_label "$name" "$id")"
-    else
+  case "$2" in
+    skip)
+      gw "$wt" reset -q --hard >/dev/null 2>&1
+      rs_add "$name" skipped "$id"
+      printf '  %s: given up\n' "$(change_label "$name" "$id")" ;;
+    covered)
+      gw "$wt" reset -q --hard >/dev/null 2>&1
       rs_add "$name" adopted "$id"
-      printf '  %s: nothing left of it, the new upstream covers it\n' "$(change_label "$name" "$id")"
-    fi
-  fi
+      printf '  %s: no longer needed, the new upstream covers it\n' "$(change_label "$name" "$id")" ;;
+    *)
+      # Only the files that were in the way are checked: a skill may show such lines on purpose.
+      if [ -f "$(conflicts_file "$name")" ]; then
+        while IFS= read -r path; do
+          if [ -n "$path" ] && [ -f "$wt/$path" ] && grep -E "$CONFLICT_END" "$wt/$path" >/dev/null 2>&1; then
+            die "unresolved <<<<<<< / >>>>>>> sections remain in $(tilde "$wt/$path"); resolve them first"
+          fi
+        done < "$(conflicts_file "$name")"
+      fi
+      new="$(wt_commit "$wt" "$id")" || die "git could not record $id while updating $name; nothing was changed. Start over: msl update $name --abort"
+      [ -n "$new" ] || die "the folder is exactly the new upstream: nothing of $(change_label "$name" "$id") was carried over. If the new upstream already does what it was for: msl update $name --covered. To give the change up: msl update $name --skip"
+      rs_add "$name" rewritten "$id"; rs_set "$name" "at.$id" "$new"
+      printf '  %s: rewritten\n' "$(change_label "$name" "$id")" ;;
+  esac
+  rm -f "$(conflicts_file "$name")"
   rs_set "$name" todo "$(printf '%s' "$todo" | sed 's/^[^ ]* *//')"
   replay_run "$name"
 }
 
+# A change that stops being part of your version without the author having taken it:
+# what it fixed is open again.
+give_up_change() { # name id by
+  local ids
+  ids="$(change_fixes "$1" "$2" | tr '\n' ' ')"
+  end_change "$1" "$2" undone "$3"
+  # shellcheck disable=SC2086
+  reopen $ids
+}
+
 # The replayed result becomes the next version.
 update_apply() { # name msg fixes
-  local name="$1" msg="$2" fixes="$3" wt rev v c id prev extra f summary="" list
+  local name="$1" msg="$2" fixes="$3" wt rev v c id prev extra f summary="" list old block=""
   wt="$(merge_dir "$name")"
-  [ -d "$wt" ] || die "no update is waiting for $name"
+  replay_waiting "$name" || die "no update is waiting for $name"
   [ -z "$(rs_get "$name" todo)" ] || die "the update of $name is not finished. $(replay_where "$name")"
-  if grep -rlE '^(<<<<<<<|>>>>>>>)( |$)' "$wt" --exclude-dir=.git >/dev/null 2>&1; then
-    die "unresolved <<<<<<< / >>>>>>> sections remain in $(tilde "$wt"); resolve them first"
-  fi
+  [ -n "$msg" ] || msg="$(rs_get "$name" msg)"
+  [ -n "$fixes" ] || fixes="$(rs_get "$name" fixes)"
   check_ids "$fixes" "$name"
-  # Apply only what was prepared on this version, with the folder matching it. If
-  # either changed since (an edit during the review), stop.
-  if [ "$(rs_get "$name" mine)" != "$(g rev-parse mine)" ] || [ "$(skill_state "$name")" != clean ]; then
-    die "$name changed while the update was waiting, so nothing was applied and your changes are untouched. Start over: msl update $name --abort, keep or discard the new edits, then msl update $name"
+  # Apply only what was prepared on this version, with the folder matching it.
+  if [ "$(rs_get "$name" mine)" != "$(g rev-parse mine)" ]; then
+    die "$name got a new version while the update was waiting, so the update no longer fits and nothing was applied. Start it again: msl update $name --abort, then msl update $name"
+  fi
+  if [ "$(skill_state "$name")" != clean ]; then
+    save_if_changed "$name"
+    die "$name has new live edits (saved), so nothing was applied. Drop them and apply again: msl discard $name, then msl update $name --apply. To keep them instead, the update has to start over: msl update $name --abort, msl keep $name -m …, msl update $name"
   fi
   rev="$(latest_upstream_rev)"
   prev="$(current_version)"
+  old="$(rs_get "$name" base)"
   v="$(next_version)"
   # Edits made in the worktree during review are part of the result: one more change.
   extra="$(wt_commit "$wt" "adjusted during review")" || version_failed "$name"
@@ -2577,9 +2723,10 @@ update_apply() { # name msg fixes
   for id in $(rs_get "$name" kept) $(rs_get "$name" rewritten); do
     c="$(rs_get "$name" "at.$id")"
     if [ "$id" = rest ]; then
-      id="$(new_change "$name" "Earlier edits, carried as one block" "$v" "$c" "Edits kept before changes were recorded one by one, or made outside msl.")"
+      id="$(new_change "$name" "Earlier edits, carried as one block" "$v" "$c" "Edits kept before changes were recorded one by one, or made outside msl." local none)"
+      block="$id"
     else
-      set_field "$(change_file "$name" "$id")" commit "$c"
+      set_realization "$(change_file "$name" "$id")" "$c" "$old"
     fi
     g update-ref "refs/msl/changes/$id" "$c"
   done
@@ -2588,10 +2735,21 @@ update_apply() { # name msg fixes
     end_change "$name" "$id" adopted "$v"
     set_field "$(change_file "$name" "$id")" adopted_in "$rev"
   done
-  for id in $(rs_get "$name" skipped); do [ "$id" = rest ] || end_change "$name" "$id" undone "$v"; done
-  for id in $(rs_get "$name" folded); do end_change "$name" "$id" folded "$v"; done
+  for id in $(rs_get "$name" skipped); do [ "$id" = rest ] || give_up_change "$name" "$id" "$v"; done
+  # Changes that were carried as one block share the block's fate.
+  for id in $(rs_get "$name" folded); do
+    if [ -n "$block" ]; then
+      end_change "$name" "$id" folded "$v"
+      set_field "$(change_file "$name" "$id")" folded_into "$block"
+    elif printf ' %s ' "$(rs_get "$name" adopted)" | grep ' rest ' >/dev/null; then
+      end_change "$name" "$id" adopted "$v"
+      set_field "$(change_file "$name" "$id")" adopted_in "$rev"
+    else
+      give_up_change "$name" "$id" "$v"
+    fi
+  done
   if [ -n "$extra" ]; then
-    id="$(new_change "$name" "${msg:-Adjusted while taking upstream $rev}" "$v" "$extra" "An edit made while reviewing the update.")"
+    id="$(new_change "$name" "${msg:-Adjusted while taking upstream $rev}" "$v" "$extra" "An edit made while reviewing the update." local none)"
     g update-ref "refs/msl/changes/$id" "$extra"
   fi
   [ -z "$fixes" ] || mark_applied "$fixes" "$v"
@@ -2600,8 +2758,9 @@ update_apply() { # name msg fixes
   list="$(rs_get "$name" adopted)";   [ -z "$list" ] || summary="$summary dropped $(printf '%s' "$list" | sed 's/ /, /g') (the author's version already has it);"
   list="$(rs_get "$name" skipped)";   [ -z "$list" ] || summary="$summary gave up $(printf '%s' "$list" | sed 's/ /, /g');"
   summary="$(printf '%s' "$summary" | sed 's/^ //; s/;$//; s/rest/your earlier edits/g')"
+  if [ -n "$(rs_get "$name" kept)$(rs_get "$name" rewritten)" ]; then list=" with your changes"; else list=""; fi
   drop_merge "$name"
-  printf '%s: %s now runs upstream %s with your changes%s\n' "$v" "$name" "$rev" "${summary:+ ($summary)}"
+  printf '%s: %s now runs upstream %s%s%s\n' "$v" "$name" "$rev" "$list" "${summary:+ ($summary)}"
   printf 'Read what the author changed against your own changes: msl diff %s %s %s. Undo this update: msl undo %s\n' "$name" "$prev" "$v" "$name"
 }
 
@@ -2627,10 +2786,8 @@ cmd_changes() { # name [cN] [--json]
   files="$(record_files "$name" changes)"
   if [ "$json" = 1 ]; then
     json_head; printf '"skill":"%s","changes":[' "$name"
-    [ -z "$files" ] || printf '%s\n' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
-    printf '],"outcomes":'
-    printf '%s' "$out" | tsv_json id outcome detail
-    printf '}\n'
+    [ -z "$files" ] || printf '%s\n' "$files" | records_of changes "$name"
+    printf ']}\n'
     return 0
   fi
   [ -n "$files" ] || { printf '(no changes recorded for %s yet)\n' "$name"; return 0; }
@@ -2708,10 +2865,8 @@ problem_list() { # name [--json]
   files="$(record_files "$name" problems)"
   if [ "$json" = 1 ]; then
     json_head; printf '"skill":"%s","problems":[' "$name"
-    [ -z "$files" ] || printf '%s\n' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
-    printf '],"states":'
-    printf '%s' "$states" | tsv_json id state open:n applied:n declined:n
-    printf '}\n'
+    [ -z "$files" ] || printf '%s\n' "$files" | records_of problems "$name"
+    printf ']}\n'
     return 0
   fi
   [ -n "$files" ] || { printf '(no problems recorded for %s yet)\n' "$name"; return 0; }
@@ -2741,7 +2896,8 @@ cmd_refine() { # name [--json]
   open="$(count_open "$name")"
   if [ "$json" = 1 ]; then
     json_head
-    printf '"skill":"%s","version":"%s","state":"%s","path":' "$name" "$ver" "$state"
+    printf '"skill":"%s","version":"%s","state":"%s","update_pending":%s,"update_stopped_at":"%s","path":' "$name" "$ver" "$state" \
+      "$(if replay_waiting "$name"; then echo true; else echo false; fi)" "$(rs_get "$name" current)"
     printf '%s\n' "$PRIMARY" | tsv_json p | sed 's/^\[{"p"://; s/}\]$//'
     printf ',"feedback":['
     while IFS= read -r f; do
@@ -2749,18 +2905,14 @@ cmd_refine() { # name [--json]
     done <<EOF
 $(feedback_files "$name")
 EOF
-    [ -z "$files" ] || printf '%s' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    [ -z "$files" ] || printf '%s' "$files" | records_of feedback "$name"
     printf '],"problems":['
     files="$(record_files "$name" problems)"
-    [ -z "$files" ] || printf '%s\n' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
-    printf '],"problem_states":'
-    problem_states "$name" | tsv_json id state open:n applied:n declined:n
-    printf ',"changes":['
+    [ -z "$files" ] || printf '%s\n' "$files" | records_of problems "$name"
+    printf '],"changes":['
     files="$(record_files "$name" changes)"
-    [ -z "$files" ] || printf '%s\n' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
-    printf '],"change_outcomes":'
-    change_outcomes "$name" | tsv_json id outcome detail
-    printf '}\n'
+    [ -z "$files" ] || printf '%s\n' "$files" | records_of changes "$name"
+    printf ']}\n'
     return 0
   fi
   [ "$state" != changed ] || ver="$ver*"
