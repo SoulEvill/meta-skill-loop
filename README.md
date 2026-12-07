@@ -46,7 +46,10 @@ You can also ask:
 - **Your skills stay where they are.** Nothing changes without your approval.
 - **Everything stays on your machine**, in `~/.meta-skill-loop`. Feedback can include
   work details, so keep that folder private.
-- **Update:** `npx skills@latest update -g`.
+- **Update meta-skill-loop itself:** `npx skills@latest update meta-skill-loop -g`.
+  To update your other skills, ask your agent to "update my skills", so your edits to
+  them are kept. A plain `npx skills update -g` puts the authors' versions back until
+  you do.
 - **Uninstall:** `npx skills@latest remove meta-skill-loop -g`.
   Your feedback and versions stay in `~/.meta-skill-loop` until you delete it.
 - **Upgrading from 0.2** (three skills): remove the two old ones,

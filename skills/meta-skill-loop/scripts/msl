@@ -676,7 +676,7 @@ cmd_add() {
 $found
 EOF
   [ -n "$primary" ] || primary="${dir:-$first}"
-  [ -n "$primary" ] || die "no skill named '$name' found in: $(skill_roots | tr '\n' ' ')"
+  [ -n "$primary" ] || die "no installed skill is named '$name'. List the installed ones: msl add. Or give its folder: msl add <path>"
   here="$(location "$primary")"
   real="$(abspath "$primary")"
 
@@ -859,7 +859,7 @@ cmd_feedback() {
 }
 
 feedback_add() {
-  local name="${1:-}" title="" severity="P2" tool="" about="" session="" ver id file body src dest
+  local name="${1:-}" title="" severity="P2" tool="" about="" session="" ver id file body src dest tracked=""
   [ -n "$name" ] || die "usage: msl feedback add <name> -t <title> [--severity P0|P1|P2|P3|nit] [--tool T] [--version vN] [--session FILE|none] < body"
   shift
   while [ $# -gt 0 ]; do
@@ -873,6 +873,10 @@ feedback_add() {
     esac
     shift
   done
+  # Logging is the way in: a skill that isn't tracked yet is added first (never modified).
+  if ! is_managed "$name"; then
+    tracked="$(cmd_add "$name" | sed -n 1p)" || exit 1
+  fi
   use_skill "$name"
   title="$(printf '%s' "$title" | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
   [ -n "$title" ] || die "feedback add needs a one-line title: -t \"<what went wrong>\""
@@ -921,6 +925,7 @@ feedback_add() {
     printf -- '---\n%s\n' "$body"
   } > "$file"
   printf '%s logged for %s (%s)\n' "$id" "$name" "$ver"
+  [ -z "$tracked" ] || printf 'now tracking %s: %s\n' "$name" "${tracked#added }"
   if [ -n "$session" ]; then
     printf 'conversation saved: %s\n' "$session"
   else
@@ -1169,6 +1174,25 @@ cmd_revert() { # name vN
   printf '%s: %s undone for %s\n' "$v" "$target" "$name"
 }
 
+# "Undo that": with no version, the latest change. If the latest version took an
+# upstream update, that update is undone by going back to the version before it.
+cmd_undo() { # name [vN]
+  local name="${1:-}" target="${2:-}" cur prev
+  [ -n "$name" ] || die "usage: msl undo <name> [vN]"
+  use_skill "$name"
+  if [ -n "$target" ]; then cmd_revert "$name" "$target"; return 0; fi
+  cur="$(current_version)"
+  [ "$cur" != v1 ] || die "$name is at v1, where its history starts; there is nothing to undo"
+  if [ "$(g rev-list --parents -n 1 mine | wc -w | tr -d ' ')" -gt 2 ]; then
+    prev="$(version_at 'mine^1')"
+    [ -n "$prev" ] || die "can't find the version before $cur (msl history $name)"
+    printf '%s took an upstream update; undoing it by going back to %s.\n' "$cur" "$prev"
+    cmd_rollback "$name" "$prev" --yes
+  else
+    cmd_revert "$name" "$cur"
+  fi
+}
+
 # Go back to a version: its content becomes the next version.
 cmd_rollback() { # name vN [--yes]
   local name="${1:-}" target="${2:-}" yes=0 v merges ids
@@ -1203,8 +1227,48 @@ cmd_rollback() { # name vN [--yes]
 #   3. no refinements of yours: take it as the next version. Otherwise merge in a
 #      temporary worktree for review; the live folder stays on your version until --apply.
 cmd_update() {
+  case "${1:-}" in ''|--all|--check|--no-fetch) update_all "$@" ;; *) update_one "$@" ;; esac
+}
+
+# "Update my skills": every tracked skill that has a source, in one go. The skills CLI
+# runs once for all of them; each skill then goes through the same steps as update_one.
+update_all() {
+  local fetch=1 check="" n names="" rc=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all) ;;
+      --no-fetch) fetch=0 ;;
+      --check) check="--check" ;;
+      *) die "update: with no skill name, the only options are --check and --no-fetch" ;;
+    esac
+    shift
+  done
+  for n in $(managed_names | tr '\n' ' '); do
+    use_skill "$n"
+    has_upstream || continue
+    names="$names $n"
+    # Edits not kept yet are saved before an installer can overwrite them.
+    [ ! -d "$PRIMARY" ] || save_if_changed "$n"
+  done
+  [ -n "$names" ] || { printf 'No tracked skill has a source to update from.\n'; return 0; }
+  if [ "$fetch" = 1 ]; then
+    command -v npx >/dev/null 2>&1 || die "npx not found; install Node.js, or update with the skills CLI yourself and rerun with --no-fetch"
+    printf 'fetching the latest versions with the skills CLI...\n'
+    DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 npx -y skills update -g -y >/dev/null 2>&1 \
+      || warn "skills CLI update reported a problem; continuing with what is on disk"
+  fi
+  for n in $names; do
+    # A subshell per skill: one that can't be updated (live edits, a pending review)
+    # says why and the rest still go through.
+    # shellcheck disable=SC2086
+    ( update_one "$n" --no-fetch $check ) || rc=1
+  done
+  return "$rc"
+}
+
+update_one() {
   local name="${1:-}" mode="review" fetch=1 msg="" fixes="" kind state rev wt v
-  [ -n "$name" ] || die "usage: msl update <name> [--check] [--no-fetch] | --apply [-m summary] [--fixes ids] | --abort | --take-upstream"
+  [ -n "$name" ] || die "usage: msl update [<name>] [--check] [--no-fetch] | <name> --apply [-m summary] [--fixes ids] | --abort | --take-upstream"
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -1318,30 +1382,62 @@ update_apply() { # name msg fixes
   printf '%s: %s now runs upstream %s with your refinements\n' "$v" "$name" "$rev"
 }
 
+# "Make it better": everything needed to propose a change, in one call. Read-only.
+cmd_refine() { # name
+  local name="${1:-}" state ver notes open
+  [ -n "$name" ] || die "usage: msl refine <name>"
+  use_skill "$name"
+  state="$(skill_state "$name")"
+  [ "$state" != changed ] || autosave
+  ver="$(current_version)"; [ "$state" != changed ] || ver="$ver*"
+  open="$(count_open "$name")"
+  printf '# %s: %s, %s, %s open feedback\n' "$name" "$ver" "$state" "$open"
+  printf 'folder: %s\n' "$PRIMARY"
+  [ -z "$(source_of "$name")" ] || printf 'source: %s\n' "$(source_of "$name")"
+  notes="$(status_notes "$name" "$state")"
+  if [ -n "$notes" ]; then
+    printf '\n## Deal with this first\n%s\n' "$notes"
+  fi
+  printf '\n## Open feedback\n'
+  feedback_list "$name"
+  printf '\n## Versions so far\n'
+  cmd_history "$name" | sed '1,2d'
+  printf '\n## Next\n'
+  if [ "$open" = 0 ]; then
+    printf 'Nothing is open. Refine only if the user names a change they want.\n'
+  fi
+  printf 'Propose the smallest edit and show it to the user. After they approve: edit the files in the folder above,\n'
+  printf 'check with: msl diff %s, then: msl keep %s -m "<what changed>" --fixes <fb-ids>\n' "$name" "$name"
+}
+
 cmd_git() { use_skill "${1:?usage: msl git <name> <git args…>}"; shift; g "$@"; }
 
 usage() {
   cat <<EOF
 msl $MSL_VERSION: meta-skill-loop bookkeeping (data in $(tilde "$MSL_HOME"))
 
-  msl status [name]                  managed skills, versions, open feedback, what needs attention
-  msl add [name|path]                start managing a skill (not modified); no name: list installed skills
+  msl feedback add <name> -t <title> [--severity P0|P1|P2|P3|nit] [--tool T] [--version vN]
+                   [--session FILE|none] < body      log feedback (starts tracking the skill if new)
+  msl refine <name>                  everything needed to propose a change: state, folder, feedback, versions
+  msl keep <name> -m <summary> [--fixes fb-…,fb-…]   live edits become the next version
+  msl undo <name> [vN]               undo the latest change (or one version); a new version
+  msl update [<name>] [--check]      take upstream updates, for one skill or all of them
+  msl status [name]                  tracked skills, versions, open feedback, what needs attention
+
+  msl add [name|path]                start tracking a skill (not modified); no name: list installed skills
   msl link <name>                    make other tool folders' copies links to the skill's one folder
   msl remove <name>                  stop managing it (data archived; skill untouched)
 
-  msl feedback add <name> -t <title> [--severity P0|P1|P2|P3|nit] [--tool T] [--version vN]
-                   [--session FILE|none] < body
   msl feedback list <name> [--all]
   msl feedback mark <fb-id> open|applied|declined [--fixed-in vN]
 
   msl diff <name> [vA [vB] | --upstream | --merge | --saved]
-  msl keep <name> -m <summary> [--fixes fb-…,fb-…]   live edits become the next version
   msl discard <name>                 throw away live edits (saved: msl restore brings them back)
   msl restore <name>
   msl history <name>
   msl revert <name> <vN>             undo one version, keep the rest
   msl rollback <name> <vN> [--yes]   go back to a version
-  msl update <name> [--check] [--no-fetch] | --apply [-m s] [--fixes ids] | --abort | --take-upstream
+  msl update <name> --apply [-m s] [--fixes ids] | --abort | --take-upstream | --no-fetch
 
   msl path <name> | msl git <name> <git args…> | msl init | msl version
 EOF
@@ -1351,7 +1447,7 @@ main() {
   local cmd="${1:-help}"
   [ $# -eq 0 ] || shift
   case "$cmd" in
-    init|add|link|remove|status|path|feedback|diff|keep|discard|restore|history|revert|rollback|update|git) ;;
+    init|add|link|remove|status|path|feedback|refine|diff|keep|discard|restore|history|undo|revert|rollback|update|git) ;;
     version|--version|help|-h|--help) ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -1372,6 +1468,8 @@ main() {
     history) cmd_history "$@" ;;
     revert) cmd_revert "$@" ;;
     rollback) cmd_rollback "$@" ;;
+    undo) cmd_undo "$@" ;;
+    refine) cmd_refine "$@" ;;
     update) cmd_update "$@" ;;
     git) cmd_git "$@" ;;
     version|--version) echo "$MSL_VERSION" ;;

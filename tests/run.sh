@@ -129,7 +129,8 @@ check "severity defaults to P2" grep -q '^severity: P2$' "$f2"
 check "a title is required" fails_on x msl feedback add grill-me
 check "empty body rejected" fails_on "" msl feedback add grill-me -t t
 check "bad severity rejected" fails_on x msl feedback add grill-me -t t --severity huge
-check "feedback on unmanaged skill rejected" fails_on x msl feedback add nope -t t
+check "feedback on a skill that isn't installed is rejected" fails_on x msl feedback add nope -t t
+has "and says how to list the installed ones" "$(echo x | msl feedback add nope -t t 2>&1 || true)" "List the installed ones: msl add"
 check "feedback --version rejects an unknown version" fails_on x msl feedback add grill-me -t t --version v9
 msl feedback mark "$(fb 002)" declined >/dev/null
 check "mark sets the status" grep -q '^status: declined$' "$f2"
@@ -224,6 +225,41 @@ has "history shows feedback linked after the keep" "$(msl history grill-me)" "la
 check "mark --fixed-in rejects an unknown version" fails msl feedback mark "$lfid" applied --fixed-in v99
 msl revert grill-me "$lv" >/dev/null
 check "revert reopens feedback linked after the keep" grep -q '^status: open$' "$lf"
+
+echo "logging starts tracking"
+skill "$HOME/.cursor/skills/fresh" fresh "Never tracked before."
+out="$(echo x | msl feedback add fresh -t "first complaint")"
+has "feedback on an installed, untracked skill is logged" "$out" "logged for fresh (v1)"
+has "and says the skill is now tracked" "$out" "now tracking fresh: fresh (local) as v1"
+has "the skill it started tracking is clean at v1" "$(state_of fresh)" "clean"
+check "tracking never modifies the skill" grep -q '^Never tracked before.$' "$HOME/.cursor/skills/fresh/SKILL.md"
+msl remove fresh >/dev/null && rm -rf "$HOME/.cursor/skills/fresh"
+
+echo "refine and undo, one command each"
+skill "$HOME/.cursor/skills/tidy" tidy "Tidy the file."
+rfid="$(printf '## Observed\nReordered my imports.\n' | msl feedback add tidy -t "Touches imports" | awk 'NR == 1 { print $1 }')"
+out="$(msl refine tidy)"
+has "refine names the version, state, and open count" "$out" "# tidy: v1, clean, 1 open feedback"
+has "refine gives the folder to edit" "$out" "folder: $HOME/.cursor/skills/tidy"
+has "refine shows the open feedback in full" "$out" "Reordered my imports."
+has "refine shows the versions so far" "$out" "added to meta-skill-loop"
+has "refine ends with the command that keeps the change" "$out" "msl keep tidy -m"
+check "refine changes nothing" test "$(state_of tidy)" = clean
+echo "Leave imports alone." >> "$HOME/.cursor/skills/tidy/SKILL.md"
+has "refine with live edits says to deal with them first" "$(msl refine tidy)" "## Deal with this first"
+msl keep tidy -m "leave imports" --fixes "$rfid" >/dev/null
+has "undo with no version undoes the latest change" "$(msl undo tidy)" "v3: v2 undone for tidy"
+lacks "the change is gone from the skill" "$(cat "$HOME/.cursor/skills/tidy/SKILL.md")" "Leave imports alone."
+check "undo reopens the feedback that change fixed" grep -q '^status: open$' "$HOME/.meta-skill-loop/skills/tidy/feedback/$rfid.md"
+sed 's/^# tidy$/# Tidy (A)/' "$HOME/.cursor/skills/tidy/SKILL.md" > "$HOME/x" && mv "$HOME/x" "$HOME/.cursor/skills/tidy/SKILL.md"; msl keep tidy -m "retitle A" >/dev/null
+echo "B." >> "$HOME/.cursor/skills/tidy/SKILL.md"; msl keep tidy -m "add B" >/dev/null
+msl undo tidy v4 >/dev/null
+out="$(cat "$HOME/.cursor/skills/tidy/SKILL.md")"
+if grep -qF -- "B." <<<"$out" && ! grep -qF -- "(A)" <<<"$out"; then ok "undo with a version undoes just that one"; else bad "undo with a version undoes just that one" "$out"; fi
+skill "$HOME/.cursor/skills/brandnew" brandnew
+msl add brandnew >/dev/null
+check "undo at v1 has nothing to undo" fails msl undo brandnew
+msl remove tidy >/dev/null; msl remove brandnew >/dev/null; rm -rf "$HOME/.cursor/skills/tidy" "$HOME/.cursor/skills/brandnew"
 
 echo "one folder per skill"
 skill "$HOME/.agents/skills/multi" multi
@@ -339,6 +375,28 @@ lock plain 333333333333
 has "a second update without refinements also applies directly" "$(msl update plain --no-fetch)" "you had no refinements to merge"
 has "second fast-forward is live" "$(cat "$HOME/.agents/skills/plain/SKILL.md")" "v three"
 check "own skills have no upstream" fails msl update grill-me
+
+echo "update every skill at once"
+lock2() { # name rev name rev: a lock file with two skills
+  printf '{"version":3,"skills":{"%s":{"sourceUrl":"https://github.com/acme/skills.git","skillPath":"skills/%s/SKILL.md","skillFolderHash":"%s"},"%s":{"sourceUrl":"https://github.com/acme/skills.git","skillPath":"skills/%s/SKILL.md","skillFolderHash":"%s"}}}' \
+    "$1" "$1" "$2" "$3" "$3" "$4" > "$HOME/.agents/.skill-lock.json"
+}
+skill "$HOME/.agents/skills/alpha" alpha "alpha one"
+skill "$HOME/.agents/skills/beta" beta "beta one"
+lock2 alpha a1a1a1a1a1a1 beta b1b1b1b1b1b1
+msl add alpha >/dev/null; msl add beta >/dev/null
+skill "$HOME/.agents/skills/alpha" alpha "alpha two"
+skill "$HOME/.agents/skills/beta" beta "beta two"
+lock2 alpha a2a2a2a2a2a2 beta b2b2b2b2b2b2
+out="$(msl update --no-fetch --check 2>&1)"
+has "update --check with no name reports on every skill" "$out" "upstream b2b2b2b2b2b2 is available for beta"
+has "and on the others" "$out" "upstream a2a2a2a2a2a2 is available for alpha"
+out="$(msl update --no-fetch 2>&1 || true)"
+has "update with no name updates every skill" "$out" "alpha updated to upstream a2a2a2a2a2a2"
+has "all of them, in one call" "$out" "beta updated to upstream b2b2b2b2b2b2"
+has "both are live" "$(cat "$HOME/.agents/skills/alpha/SKILL.md" "$HOME/.agents/skills/beta/SKILL.md")" "beta two"
+check "update with no name rejects per-skill options" fails msl update --apply
+msl remove alpha >/dev/null; msl remove beta >/dev/null; rm -rf "$HOME/.agents/skills/alpha" "$HOME/.agents/skills/beta"
 
 echo "send upstream: the patch carries binary files; a PR starts from upstream, not the fork"
 skill "$HOME/.agents/skills/assets" assets "Use the logo."
