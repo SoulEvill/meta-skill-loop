@@ -417,7 +417,7 @@ lacks "and not to the other" "$(msl feedback list pr-review)" "team one"
 check "a name with a slash is rejected" fails msl add "$HOME/team/.cursor/skills/pr-review" --as a/b
 msl remove pr-review >/dev/null; msl remove team-pr-review >/dev/null
 
-echo "skills CLI upstream: update, merge, conflicts"
+echo "skills CLI upstream: update, review, conflicts"
 skill "$HOME/.agents/skills/grilling" grilling "Ask the whole frontier in one round.
 Keep going until done."
 lock grilling aaaaaaaaaaaa
@@ -444,14 +444,16 @@ Summarize at the end."
 lock grilling bbbbbbbbbbbb
 has "direct installer update detected" "$(state_of grilling)" "upstream"
 check "keep refuses an upstream version" fails msl keep grilling -m x
-out="$(msl update grilling --no-fetch)"
-has "update records upstream and prepares a merge" "$out" "merged with your version cleanly"
+out="$(msl update grilling --no-fetch --review)"
+has "update records upstream and replays your change on it" "$out" 'c1 ("3 questions"): kept'
+has "--review waits instead of applying" "$out" "Ready for review; the live skill is unchanged"
 has "live folder is back on your version during review" "$(cat "$HOME/.agents/skills/grilling/SKILL.md")" "Ask at most 3 questions per round."
 lacks "live folder does not yet have upstream" "$(cat "$HOME/.agents/skills/grilling/SKILL.md")" "Summarize at the end."
 has "diff --merge shows what would change" "$(msl diff grilling --merge)" "+Summarize at the end."
-check "a second update waits for the pending merge" fails msl update grilling --no-fetch
+has "a second update says one is waiting" "$(msl update grilling --no-fetch 2>&1 || true)" "It is ready for review: msl diff grilling --merge"
+has "status says so too" "$(msl status grilling)" "an upstream update is waiting. It is ready for review"
 upf="$(echo x | msl feedback add grilling -t "no summary" | awk 'NR == 1 { print $1 }')"
-has "apply makes the next version" "$(msl update grilling --apply --fixes "$upf")" "v3: grilling now runs upstream bbbbbbbbbbbb with your refinements"
+has "apply makes the next version" "$(msl update grilling --apply --fixes "$upf")" "v3: grilling now runs upstream bbbbbbbbbbbb with your changes (kept c1)"
 check "feedback fixed by the update is applied in it" grep -q '^fixed_in: v3$' "$HOME/.meta-skill-loop/skills/grilling/feedback/$upf.md"
 out="$(cat "$HOME/.agents/skills/grilling/SKILL.md")"
 if grep -qF -- "Ask at most 3" <<<"$out" && grep -qF -- "Summarize at the end." <<<"$out"; then ok "merged skill has upstream change and your refinement"; else bad "merged skill has upstream change and your refinement" "$out"; fi
@@ -469,12 +471,18 @@ skill "$HOME/.agents/skills/grilling" grilling "Ask exactly one question per rou
 Keep going until done.
 Summarize at the end."
 lock grilling cccccccccccc
-has "conflicting update is reported" "$(msl update grilling --no-fetch)" "with conflicts in"
-check "apply refuses unresolved conflicts" fails msl update grilling --apply
-has "abort drops the merge" "$(msl update grilling --abort)" "dropped the pending merge"
-has "unmerged upstream is reported" "$(msl status grilling)" "not merged into your version yet"
+out="$(msl update grilling --no-fetch)"
+has "a change that no longer fits stops the update" "$out" 'c1 ("3 questions"): does not fit the new text'
+has "and says how to go on" "$out" "msl update grilling --continue"
+has "the live skill keeps your version meanwhile" "$(cat "$HOME/.agents/skills/grilling/SKILL.md")" "Ask at most 3 questions per round."
+has "apply refuses an unfinished update" "$(msl update grilling --apply 2>&1 || true)" "It stopped at c1"
+has "continue refuses unresolved sections" "$(msl update grilling --continue 2>&1 || true)" "unresolved <<<<<<< / >>>>>>> sections"
+has "status says where it stopped" "$(msl status grilling)" "It stopped at c1"
+has "abort drops the update" "$(msl update grilling --abort)" "dropped the pending update"
+has "upstream not taken yet is reported" "$(msl status grilling)" "is recorded but not in your version yet"
 has "take-upstream replaces your version" "$(msl update grilling --take-upstream)" "as published"
 has "live is now plain upstream" "$(cat "$HOME/.agents/skills/grilling/SKILL.md")" "Ask exactly one question per round."
+has "and the change is recorded as undone" "$(msl changes grilling)" "undone in v4"
 
 echo "fast-forward when you have no refinements"
 skill "$HOME/.agents/skills/plain" plain "v one"
@@ -482,7 +490,7 @@ lock plain 111111111111
 msl add plain >/dev/null
 skill "$HOME/.agents/skills/plain" plain "v two"
 lock plain 222222222222
-has "update without refinements applies directly" "$(msl update plain --no-fetch)" "you had no refinements to merge"
+has "update without changes of yours applies directly" "$(msl update plain --no-fetch)" "you had no changes of your own to carry over"
 has "fast-forwarded content is live" "$(cat "$HOME/.agents/skills/plain/SKILL.md")" "v two"
 skill "$HOME/.agents/skills/plain" plain "v two and a half"
 lock plain 252525252525
@@ -493,7 +501,7 @@ has "check leaves your version live" "$(cat "$HOME/.agents/skills/plain/SKILL.md
 lacks "check does not apply upstream" "$(cat "$HOME/.agents/skills/plain/SKILL.md")" "half"
 skill "$HOME/.agents/skills/plain" plain "v three"
 lock plain 333333333333
-has "a second update without refinements also applies directly" "$(msl update plain --no-fetch)" "you had no refinements to merge"
+has "a second update without changes of yours also applies directly" "$(msl update plain --no-fetch)" "you had no changes of your own to carry over"
 has "second fast-forward is live" "$(cat "$HOME/.agents/skills/plain/SKILL.md")" "v three"
 check "own skills have no upstream" fails msl update grill-me
 
@@ -517,7 +525,120 @@ has "update with no name updates every skill" "$out" "alpha updated to upstream 
 has "all of them, in one call" "$out" "beta updated to upstream b2b2b2b2b2b2"
 has "both are live" "$(cat "$HOME/.agents/skills/alpha/SKILL.md" "$HOME/.agents/skills/beta/SKILL.md")" "beta two"
 check "update with no name rejects per-skill options" fails msl update --apply
+# One of them is refined: its change is carried over without a question.
+echo "Mine." >> "$HOME/.agents/skills/alpha/SKILL.md"; msl keep alpha -m "my line" --why "I need it" >/dev/null
+printf -- '---\nname: alpha\ndescription: test skill alpha\n---\n\n# alpha, retitled\nalpha two\n' > "$HOME/.agents/skills/alpha/SKILL.md"
+skill "$HOME/.agents/skills/beta" beta "beta three"
+lock2 alpha a3a3a3a3a3a3 beta b3b3b3b3b3b3
+out="$(msl update --no-fetch 2>&1 || true)"
+has "a refined skill is updated with its change replayed" "$out" "alpha now runs upstream a3a3a3a3a3a3 with your changes (kept c1)"
+has "next to one with no changes" "$out" "beta updated to upstream b3b3b3b3b3b3"
+out="$(cat "$HOME/.agents/skills/alpha/SKILL.md")"
+if grep -qF -- "# alpha, retitled" <<<"$out" && grep -qF -- "Mine." <<<"$out"; then ok "it has the new upstream and your change"; else bad "it has the new upstream and your change" "$out"; fi
 msl remove alpha >/dev/null; msl remove beta >/dev/null; rm -rf "$HOME/.agents/skills/alpha" "$HOME/.agents/skills/beta"
+
+echo "update by replay: kept, already there, rewritten"
+# Three changes of yours; the new upstream has one of them, breaks one, leaves one alone.
+rp="$HOME/.agents/skills/replay"
+rbody() { # title-line rule-line tail-line...
+  printf -- '---\nname: replay\ndescription: test skill replay\n---\n\n%s\n\nIntro.\n\n## Rules\n\n%s\n\n## Steps\n\nStep one.\n\n## Output\n\n%s\n' "$1" "$2" "$3" > "$rp/SKILL.md"
+}
+mkdir -p "$rp"; rbody "# replay" "Be brief." "Plain text."
+lock replay r1r1r1r1r1r1
+msl add replay >/dev/null
+rbody "# replay (mine)" "Be brief." "Plain text."
+msl keep replay -m "my title" --why "I search for it by this name" >/dev/null
+rbody "# replay (mine)" "Be brief, three lines at most." "Plain text."
+msl keep replay -m "three lines" --why "Answers ran long" >/dev/null
+rbody "# replay (mine)" "Be brief, three lines at most." "Plain text, no tables."
+msl keep replay -m "no tables" --why "Tables break in my terminal" >/dev/null
+# upstream: adopts "no tables" word for word, rewrites the rule line, leaves the title.
+rbody "# replay" "Be short and direct." "Plain text, no tables."
+lock replay r2r2r2r2r2r2
+out="$(msl update replay --no-fetch)"
+has "a change that still applies is kept" "$out" 'c1 ("my title"): kept'
+has "a change the text moved under stops the replay" "$out" 'c2 ("three lines"): does not fit the new text'
+has "with the reason it exists" "$out" "Why it exists: Answers ran long"
+has "and the file to rewrite" "$out" "  SKILL.md"
+lacks "later changes wait their turn" "$out" "c3"
+has "the live skill is your version meanwhile" "$(cat "$rp/SKILL.md")" "Be brief, three lines at most."
+# The agent rewrites the change for the new text.
+mw="$HOME/.meta-skill-loop/skills/replay/merge"
+awk '/^<<<<<<< /{skip=1; next} /^=======/{next} /^>>>>>>> /{skip=0; print "Be short and direct, three lines at most."; next} !skip' "$mw/SKILL.md" > "$HOME/x" && mv "$HOME/x" "$mw/SKILL.md"
+out="$(msl update replay --continue)"
+has "continue records the rewrite" "$out" 'c2 ("three lines"): rewritten'
+has "a change upstream already has is dropped" "$out" 'c3 ("no tables"): no longer needed, the new upstream already has it'
+has "a rewrite waits for review" "$out" "Ready for review"
+has "the review shows the rewrite" "$(msl diff replay --merge)" "+Be short and direct, three lines at most."
+out="$(msl update replay --apply)"
+has "apply sums up what happened to each change" "$out" "v5: replay now runs upstream r2r2r2r2r2r2 with your changes (kept c1; rewrote c2; dropped c3 (the author's version already has it))"
+out="$(cat "$rp/SKILL.md")"
+if grep -qF -- "# replay (mine)" <<<"$out" && grep -qF -- "Be short and direct, three lines at most." <<<"$out" && grep -qF -- "Plain text, no tables." <<<"$out"; then ok "the result has upstream and your changes"; else bad "the result has upstream and your changes" "$out"; fi
+out="$(msl changes replay)"
+has "the adopted change says so" "$out" "the published version has it since upstream r2r2r2r2r2r2"
+check "adopted changes are no longer yours to carry" grep -q '^status: adopted$' "$HOME/.meta-skill-loop/skills/replay/changes/c3.md"
+has "your version differs from upstream by your changes only" "$(msl diff replay --upstream)" "+Be short and direct, three lines at most."
+lacks "and not by what upstream took" "$(msl diff replay --upstream)" "no tables"
+# The next update replays the same changes again, cleanly, with nothing to ask.
+rbody "# replay" "Be short and direct." "Plain text, no tables.
+Never use emoji."
+lock replay r3r3r3r3r3r3
+out="$(msl update replay --no-fetch)"
+has "the next update applies without a question" "$out" "v6: replay now runs upstream r3r3r3r3r3r3 with your changes (kept c1, c2)"
+has "and the result is live" "$(cat "$rp/SKILL.md")" "Never use emoji."
+has "with the rewritten change still in" "$(cat "$rp/SKILL.md")" "Be short and direct, three lines at most."
+# One change can still be undone after updates.
+has "a change is undone on its own after updates" "$(msl undo replay c1)" 'c1 ("my title") undone'
+has "its text is back to upstream's" "$(cat "$rp/SKILL.md")" "# replay"
+lacks "without the change" "$(cat "$rp/SKILL.md")" "(mine)"
+has "the others stay" "$(cat "$rp/SKILL.md")" "three lines at most."
+# Giving a change up during an update.
+rbody "# replay" "Keep answers under five lines." "Plain text, no tables.
+Never use emoji."
+lock replay r4r4r4r4r4r4
+out="$(msl update replay --no-fetch)"
+has "a broken change stops again" "$out" 'c2 ("three lines"): does not fit the new text'
+out="$(msl update replay --skip)"
+has "skip gives the change up" "$out" 'c2 ("three lines"): given up'
+has "and the update applies, since nothing was rewritten" "$out" "(gave up c2)"
+has "the live skill is upstream's text there" "$(cat "$rp/SKILL.md")" "Keep answers under five lines."
+check "the given-up change is recorded as undone" grep -q '^status: undone$' "$HOME/.meta-skill-loop/skills/replay/changes/c2.md"
+# Undoing an update goes back to the version before it, and brings the change back.
+has "undo takes the update back" "$(msl undo replay)" "now has the content of v7"
+check "and the change it gave up is yours again" grep -q '^status: local$' "$HOME/.meta-skill-loop/skills/replay/changes/c2.md"
+has "with its text" "$(cat "$rp/SKILL.md")" "Be short and direct, three lines at most."
+
+echo "update by replay: edits from before changes were recorded"
+lg="$HOME/.agents/skills/legacy"
+skill "$lg" legacy "Line one.
+
+Line two."
+lock legacy l1l1l1l1l1l1
+msl add legacy >/dev/null
+sed 's/^Line one.$/Line one, mine./' "$lg/SKILL.md" > "$HOME/x" && mv "$HOME/x" "$lg/SKILL.md"
+msl keep legacy -m "mine" >/dev/null
+rm -rf "$HOME/.meta-skill-loop/skills/legacy/changes"   # as a 0.3 workspace: versions, no change records
+skill "$lg" legacy "Line one.
+
+Line two, upstream."
+lock legacy l2l2l2l2l2l2
+out="$(msl update legacy --no-fetch)"
+has "earlier edits are carried as one block" "$out" "your earlier edits: kept"
+has "and the update applies" "$out" "v3: legacy now runs upstream l2l2l2l2l2l2 with your changes (kept your earlier edits)"
+out="$(cat "$lg/SKILL.md")"
+if grep -qF -- "Line one, mine." <<<"$out" && grep -qF -- "Line two, upstream." <<<"$out"; then ok "nothing of yours is lost"; else bad "nothing of yours is lost" "$out"; fi
+has "the block becomes a recorded change" "$(msl changes legacy)" "Earlier edits, carried as one block"
+# A change whose record no longer matches the history: everything is carried as one block.
+echo "More of mine." >> "$lg/SKILL.md"; msl keep legacy -m "more" --why "needed" >/dev/null
+msl git legacy update-ref -d refs/msl/changes/c1 >/dev/null 2>&1 || true
+sed 's/^commit: .*/commit: 0000000000000000000000000000000000000000/' "$HOME/.meta-skill-loop/skills/legacy/changes/c1.md" > "$HOME/x" && mv "$HOME/x" "$HOME/.meta-skill-loop/skills/legacy/changes/c1.md"
+printf -- '---\nname: legacy\ndescription: test skill legacy, improved\n---\n\n# legacy\nLine one.\n\nLine two, upstream.\n' > "$lg/SKILL.md"
+lock legacy l3l3l3l3l3l3
+out="$(msl update legacy --no-fetch)"
+has "records that don't add up fall back to one block" "$out" "your earlier edits: kept"
+out="$(cat "$lg/SKILL.md")"
+if grep -qF -- "Line one, mine." <<<"$out" && grep -qF -- "More of mine." <<<"$out" && grep -qF -- "test skill legacy, improved" <<<"$out"; then ok "and still nothing is lost"; else bad "and still nothing is lost" "$out"; fi
+has "the changes it replaced say so" "$(msl changes legacy)" "carried on as part of a later change"
 
 echo "send upstream: the patch carries binary files; a PR starts from upstream, not the fork"
 skill "$HOME/.agents/skills/assets" assets "Use the logo."
@@ -619,7 +740,7 @@ check "recording it leaves the skill in place, not empty" test -f "$HOME/.agents
 has "and your version stays live in every tool" "$(cat "$HOME/.claude/skills/relinked/SKILL.md")" "Mine."
 
 echo "review fixes"
-# A pending merge is applied only if nothing changed since it was prepared.
+# A waiting update is applied only if nothing changed since it was prepared.
 skill "$HOME/.agents/skills/pending" pending "Line one.
 
 Line two."
@@ -631,15 +752,18 @@ skill "$HOME/.agents/skills/pending" pending "Line one.
 
 Line two, upstream."
 lock pending 222222222222
-msl update pending --no-fetch >/dev/null
+msl update pending --no-fetch --review >/dev/null
 echo "Edited during the review." >> "$HOME/.agents/skills/pending/SKILL.md"
 check "apply refuses when the skill changed during the review" fails msl update pending --apply
 has "and the new edit is untouched" "$(cat "$HOME/.agents/skills/pending/SKILL.md")" "Edited during the review."
 has "and no version was made" "$(version_of pending)" "v2"
 msl update pending --abort >/dev/null
 msl discard pending >/dev/null
-msl update pending --no-fetch >/dev/null
-has "a fresh review applies" "$(msl update pending --apply)" "v3: pending now runs upstream 222222222222"
+msl update pending --no-fetch --review >/dev/null
+echo "Added while reviewing." >> "$HOME/.meta-skill-loop/skills/pending/merge/SKILL.md"
+has "a fresh review applies" "$(msl update pending --apply -m "review note")" "v3: pending now runs upstream 222222222222"
+has "an edit made during the review is in the result" "$(cat "$HOME/.agents/skills/pending/SKILL.md")" "Added while reviewing."
+has "and recorded as a change of its own" "$(msl changes pending)" "review note"
 
 # A version is never claimed if git can't record it.
 msl git tooling config commit.gpgsign true && msl git tooling config gpg.program false

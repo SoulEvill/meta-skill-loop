@@ -569,6 +569,7 @@ merge_dir() { printf '%s\n' "$(skill_dir "$1")/merge"; }
 drop_merge() { # name
   local wt
   wt="$(merge_dir "$1")"
+  rm -f "$(replay_file "$1")"
   [ -d "$wt" ] || return 0
   g worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
   g worktree prune
@@ -760,6 +761,7 @@ revive_change() { # name id: it is part of your version again
   set_field "$f" status "${was:-local}"
   set_field "$f" was
   set_field "$f" ended
+  set_field "$f" adopted_in
 }
 
 # After a version that went back in history (undo, rollback): each change is active
@@ -772,7 +774,8 @@ settle_changes() { # name restored-number new-version
     v="$(field "$f" version)"; v="${v#v}"; e="$(field "$f" ended)"; st="$(field "$f" status)"
     if [ "$v" -gt "$2" ]; then
       ! is_active "$st" || end_change "$1" "$(field "$f" id)" undone "$3"
-    elif [ "$st" = undone ]; then
+    elif ! is_active "$st"; then
+      # Ended (undone, adopted by upstream, folded into a block) after the restored version.
       case "$e" in v[0-9]*) [ "${e#v}" -le "$2" ] || revive_change "$1" "$(field "$f" id)" ;; esac
     fi
   done <<EOF
@@ -787,7 +790,7 @@ change_outcomes() { # name
   local f
   { entries_tsv "$1"; echo "=changes"
     while IFS= read -r f; do
-      [ -z "$f" ] || printf '%s\t%s\t%s\t%s\n' "$(field "$f" id)" "$(field "$f" status)" "$(field "$f" version)" "$(field "$f" ended)"
+      [ -z "$f" ] || printf '%s\t%s\t%s\t%s\t%s\n' "$(field "$f" id)" "$(field "$f" status)" "$(field "$f" version)" "$(field "$f" ended)" "$(field "$f" adopted_in)"
     done <<EOF
 $(record_files "$1" changes)
 EOF
@@ -804,7 +807,8 @@ EOF
       for (i = 1; i <= n; i++)
         if (st[i] == "open" && pr[i] != "-" && vn[i] >= vnum && index(fixedprob[v], " " pr[i] " ")) bad++
       if (status == "undone") print id "\tundone\tundone in " ended
-      else if (status == "adopted") print id "\tadopted\tthe author made this change (upstream " ended ")"
+      else if (status == "adopted") print id "\tadopted\tthe published version has it since upstream " $5 " (" ended ")"
+      else if (status == "folded") print id "\tfolded\tcarried on as part of a later change since " ended
       else if (bad) print id "\tregressed\t" bad " open complaint(s) since"
       else if (status == "trial") print id "\ttrial\ton trial, no complaint so far"
       else print id "\theld\tno complaint since"
@@ -1129,9 +1133,9 @@ EOF
       "$name" "$(g log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' refs/stash)" "$name" "$name"
   fi
   if [ -d "$(merge_dir "$name")" ]; then
-    printf '  %s: an upstream merge is waiting for review: msl diff %s --merge, then msl update %s --apply or --abort\n' "$name" "$name" "$name"
+    printf '  %s: an upstream update is waiting. %s\n' "$name" "$(replay_where "$name")"
   elif has_upstream && ! g merge-base --is-ancestor upstream mine 2>/dev/null; then
-    printf '  %s: upstream %s is recorded but not merged into your version yet. See it: msl update %s --check\n' "$name" "$(latest_upstream_rev)" "$name"
+    printf '  %s: upstream %s is recorded but not in your version yet. See it: msl update %s --check. Take it: msl update %s\n' "$name" "$(latest_upstream_rev)" "$name" "$name"
   fi
 }
 
@@ -1390,8 +1394,8 @@ cmd_diff() {
       g diff mine refs/stash ;;
     --merge)
       wt="$(merge_dir "$name")"
-      [ -d "$wt" ] || die "no upstream merge in progress for $name"
-      printf '# your version %s -> pending merge (live folder unchanged)\n' "$(current_version)"
+      [ -d "$wt" ] || die "no update is waiting for $name"
+      printf '# your version %s -> what the update would make it (live folder unchanged)\n' "$(current_version)"
       stage git -C "$wt"
       git -C "$wt" diff --cached mine ;;
     v[0-9]*)
@@ -1659,7 +1663,7 @@ cmd_rollback() { # name vN [--yes]
 #   3. no refinements of yours: take it as the next version. Otherwise merge in a
 #      temporary worktree for review; the live folder stays on your version until --apply.
 cmd_update() {
-  case "${1:-}" in ''|--all|--check|--no-fetch) update_all "$@" ;; *) update_one "$@" ;; esac
+  case "${1:-}" in ''|--all|--check|--no-fetch|--review) update_all "$@" ;; *) update_one "$@" ;; esac
 }
 
 # "Update my skills": every tracked skill that has a source, in one go. The skills CLI
@@ -1671,7 +1675,8 @@ update_all() {
       --all) ;;
       --no-fetch) fetch=0 ;;
       --check) check="--check" ;;
-      *) die "update: with no skill name, the only options are --check and --no-fetch" ;;
+      --review) check="--review" ;;
+      *) die "update: with no skill name, the only options are --check, --review and --no-fetch" ;;
     esac
     shift
   done
@@ -1699,13 +1704,16 @@ update_all() {
 }
 
 update_one() {
-  local name="${1:-}" mode="review" fetch=1 msg="" fixes="" kind state rev wt v
-  [ -n "$name" ] || die "usage: msl update [<name>] [--check] [--no-fetch] | <name> --apply [-m summary] [--fixes ids] | --abort | --take-upstream"
+  local name="${1:-}" mode="update" fetch=1 msg="" fixes="" review=0 kind state rev wt v id
+  [ -n "$name" ] || die "usage: msl update [<name>] [--check] [--review] | <name> --continue | --skip | --apply [-m summary] [--fixes ids] | --abort | --take-upstream"
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
       --no-fetch) fetch=0 ;;
       --check) mode="check" ;;
+      --review) review=1 ;;
+      --continue) mode="continue" ;;
+      --skip) mode="skip" ;;
       --apply) mode="apply" ;;
       --abort) mode="abort" ;;
       --take-upstream) mode="take" ;;
@@ -1722,13 +1730,14 @@ update_one() {
 
   case "$mode" in
     abort)
-      [ -d "$wt" ] || die "no upstream merge in progress for $name"
+      [ -d "$wt" ] || die "no update is waiting for $name"
       drop_merge "$name"
-      printf 'dropped the pending merge; %s stays on %s (upstream %s still recorded, not merged)\n' "$name" "$(current_version)" "$(latest_upstream_rev)"
+      printf 'dropped the pending update; %s stays on %s (upstream %s still recorded, not taken)\n' "$name" "$(current_version)" "$(latest_upstream_rev)"
       return 0 ;;
     apply) update_apply "$name" "$msg" "$fixes"; return 0 ;;
+    continue|skip) replay_resume "$name" "$mode"; return 0 ;;
   esac
-  [ "$mode" = take ] || [ ! -d "$wt" ] || die "a merge is already waiting for review: msl diff $name --merge, then msl update $name --apply, --abort, or --take-upstream"
+  [ "$mode" = take ] || [ ! -d "$wt" ] || die "an update of $name is already waiting. $(replay_where "$name")"
 
   state="$(skill_state "$name")"
   [ "$state" != changed ] || { autosave; die "$name has live edits (saved); keep or discard them before updating"; }
@@ -1756,11 +1765,11 @@ update_one() {
   fi
   rev="$(latest_upstream_rev)"
 
-  # 3. Report (--check), take, or merge for review.
+  # 3. Report (--check), take as published, or replay your changes on it.
   if [ "$mode" = check ]; then
     printf 'upstream %s is available for %s and not in your version yet (%s). Nothing was changed.\n' "$rev" "$name" "$(current_version)"
     printf 'To take it: msl update %s' "$name"
-    if has_refinements; then printf ' (merged with your refinements for review first)\n'; else printf ' (you have no refinements, so it applies directly)\n'; fi
+    if has_refinements; then printf ' (your changes are replayed on it, one by one)\n'; else printf ' (you have no changes of your own, so it applies directly)\n'; fi
     printf '\n# what upstream changed (last upstream in your version -> upstream %s)\n' "$rev"
     g diff "$(g merge-base mine upstream)" upstream
     return 0
@@ -1768,50 +1777,230 @@ update_one() {
   if [ "$mode" = take ]; then
     drop_merge "$name"
     v="$(take_upstream "$name" "took upstream $rev as-is (local refinements dropped)")" || version_failed "$name"
+    for id in $(active_changes "$name" | tr '\n' ' '); do end_change "$name" "$id" undone "$v"; done
     printf '%s: %s now runs upstream %s as published; earlier versions stay in msl history\n' "$v" "$name" "$rev"
     return 0
   fi
   if ! has_refinements; then
     v="$(take_upstream "$name" "took upstream $rev")" || version_failed "$name"
-    printf '%s: %s updated to upstream %s (you had no refinements to merge)\n' "$v" "$name" "$rev"
+    printf '%s: %s updated to upstream %s (you had no changes of your own to carry over)\n' "$v" "$name" "$rev"
     return 0
   fi
-  g worktree add -q --detach "$wt" mine >/dev/null 2>&1
-  if gw "$wt" merge -q --no-ff --no-commit upstream >/dev/null 2>&1; then
-    printf 'Upstream %s merged with your version cleanly, waiting for review. The live skill is unchanged.\n' "$rev"
-  else
-    printf 'Upstream %s merged with your version, with conflicts in:\n' "$rev"
-    git -C "$wt" diff --name-only --diff-filter=U | sed 's/^/  /'
-    printf 'Resolve the <<<<<<< / >>>>>>> sections in %s. The live skill is unchanged.\n' "$(tilde "$wt")"
-  fi
-  printf 'Review:  msl diff %s --merge        (what your skill would become)\n' "$name"
-  printf '         msl diff %s --upstream     (your refinements before this update)\n' "$name"
-  printf 'Then:    msl update %s --apply [-m summary] [--fixes fb-…]   or   msl update %s --abort\n' "$name" "$name"
+  replay_start "$name" "$review"
 }
 
-update_apply() { # name msg fixes
-  local name="$1" msg="$2" fixes="$3" wt rev v c
+# ------------------------------------------------------- update by replay ---
+# Your version is the published one plus your changes. When the published one
+# moves, each change is replayed on the new one, in the order it was made, in a
+# temporary worktree (merge/); the live folder stays on your version meanwhile.
+# Per change, one of three things happens:
+#   kept       it still applies
+#   adopted    applying it changes nothing: the new upstream already has it
+#   conflict   the text around it moved: the replay stops there so the change can be
+#              rewritten from its reason (--continue), or given up (--skip)
+# Nothing rewritten: the result becomes the next version at once. Otherwise it waits
+# for review (--apply). Progress is kept in a small state file, so each step is one
+# msl call.
+
+replay_file() { printf '%s\n' "$(skill_dir "$1")/replay"; }
+rs_get() { field "$(replay_file "$1")" "$2"; }
+rs_set() { # name key value
+  local f tmp
+  f="$(replay_file "$1")"; tmp="$(mktemp)"
+  { [ ! -f "$f" ] || awk -v k="$2" 'index($0, k ": ") != 1' "$f"; printf '%s: %s\n' "$2" "$3"; } > "$tmp"
+  mv "$tmp" "$f"
+}
+rs_add() { rs_set "$1" "$2" "$(printf '%s %s' "$(rs_get "$1" "$2")" "$3" | sed 's/^ *//')"; }
+
+change_label() { # name id
+  if [ "$2" = rest ]; then printf 'your earlier edits'
+  else printf '%s ("%s")' "$2" "$(field "$(change_file "$1" "$2")" title)"; fi
+}
+
+# Stage the worktree and turn it into a commit on top of its HEAD. Prints the new
+# commit, or nothing if the content is what HEAD already has.
+wt_commit() { # wt message
+  local t c
+  stage gw "$1"
+  t="$(gw "$1" write-tree)" || return 1
+  [ "$t" != "$(git -C "$1" rev-parse 'HEAD^{tree}')" ] || return 0
+  c="$(g commit-tree "$t" -p "$(git -C "$1" rev-parse HEAD)" -m "$2")" || return 1
+  gw "$1" reset -q --hard "$c" || return 1
+  printf '%s\n' "$c"
+}
+
+# Where a waiting update stands, as one line of what to do next.
+replay_where() { # name
+  local cur
+  cur="$(rs_get "$1" current)"
+  if [ -n "$cur" ]; then
+    printf 'It stopped at %s: rewrite it in %s, then msl update %s --continue (or --skip, or --abort).' "$(change_label "$1" "$cur")" "$(tilde "$(merge_dir "$1")")" "$1"
+  else
+    printf 'It is ready for review: msl diff %s --merge, then msl update %s --apply (or --abort).' "$1" "$1"
+  fi
+}
+
+replay_start() { # name review
+  local name="$1" wt base todo id c ok=1 tip rest="" folded=""
   wt="$(merge_dir "$name")"
-  [ -d "$wt" ] || die "no upstream merge in progress for $name"
+  base="$(g merge-base mine upstream)"
+  todo="$(active_changes "$name" | tr '\n' ' ' | sed 's/ *$//')"
+  rm -f "$(replay_file "$name")"
+  g worktree add -q --detach "$wt" "$base" >/dev/null 2>&1 || die "could not prepare the update of $name in $(tilde "$wt")"
+  # Do the recorded changes account for your whole version? Apply them to the upstream
+  # your version was based on and compare. Whatever they leave out (edits kept before
+  # changes were recorded one by one, or history rewritten since) is carried as one
+  # more block, so nothing of yours is ever dropped by an update.
+  for id in $todo; do
+    c="$(field "$(change_file "$name" "$id")" commit)"
+    if gw "$wt" cherry-pick -n "$c" >/dev/null 2>&1 && wt_commit "$wt" "$id" >/dev/null; then :; else ok=0; break; fi
+  done
+  gw "$wt" reset -q --hard >/dev/null 2>&1 || true
+  tip="$(git -C "$wt" rev-parse HEAD)"
+  if [ "$ok" = 0 ]; then
+    rest="$(g commit-tree "$(mine_tree)" -p "$base" -m rest)"
+    folded="$todo"; todo="rest"
+  elif [ "$(git -C "$wt" rev-parse 'HEAD^{tree}')" != "$(mine_tree)" ]; then
+    rest="$(g commit-tree "$(mine_tree)" -p "$tip" -m rest)"
+    todo="$(printf '%s rest' "$todo" | sed 's/^ *//')"
+  fi
+  gw "$wt" checkout -q --detach upstream >/dev/null 2>&1 || die "could not prepare the update of $name"
+  rs_set "$name" mine "$(g rev-parse mine)"
+  rs_set "$name" rev "$(latest_upstream_rev)"
+  rs_set "$name" review "$2"
+  rs_set "$name" todo "$todo"
+  [ -z "$rest" ] || rs_set "$name" rest "$rest"
+  [ -z "$folded" ] || rs_set "$name" folded "$folded"
+  printf '%s: upstream %s. Replaying your changes on it:\n' "$name" "$(latest_upstream_rev)"
+  replay_run "$name"
+}
+
+replay_run() { # name
+  local name="$1" wt todo id c new why
+  wt="$(merge_dir "$name")"
+  while :; do
+    todo="$(rs_get "$name" todo)"
+    [ -n "$todo" ] || break
+    id="${todo%% *}"
+    if [ "$id" = rest ]; then c="$(rs_get "$name" rest)"; else c="$(field "$(change_file "$name" "$id")" commit)"; fi
+    if gw "$wt" cherry-pick -n "$c" >/dev/null 2>&1; then
+      new="$(wt_commit "$wt" "$id")" || die "git could not record $id while updating $name; nothing was changed. Start over: msl update $name --abort"
+      if [ -n "$new" ]; then
+        rs_add "$name" kept "$id"; rs_set "$name" "at.$id" "$new"
+        printf '  %s: kept\n' "$(change_label "$name" "$id")"
+      else
+        rs_add "$name" adopted "$id"
+        printf '  %s: no longer needed, the new upstream already has it\n' "$(change_label "$name" "$id")"
+      fi
+      rs_set "$name" todo "$(printf '%s' "$todo" | sed 's/^[^ ]* *//')"
+      continue
+    fi
+    rs_set "$name" current "$id"
+    printf '  %s: does not fit the new text\n' "$(change_label "$name" "$id")"
+    if [ "$id" = rest ]; then
+      why="edits made before changes were recorded one by one, or outside msl (see them: msl diff $name --upstream)"
+    else
+      why="$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; next } !fm && NF { print; exit }' "$(change_file "$name" "$id")")"
+      why="${why:-no reason was recorded; its title and the feedback it fixed say what it was for} (in full: msl changes $name $id)"
+    fi
+    printf '\nWhy it exists: %s\n' "$why"
+    printf 'Rewrite it for the new text. These files have <<<<<<< / >>>>>>> sections to resolve, in %s:\n' "$(tilde "$wt")"
+    git -C "$wt" diff --name-only --diff-filter=U | sed 's/^/  /'
+    printf 'Make the result do what the change was for, then: msl update %s --continue\n' "$name"
+    printf 'If the new upstream text already covers it: msl update %s --skip. To leave everything as it was: msl update %s --abort\n' "$name" "$name"
+    printf 'The live skill is unchanged meanwhile.\n'
+    return 0
+  done
+  rs_set "$name" current ""
+  if [ -n "$(rs_get "$name" rewritten)" ] || [ "$(rs_get "$name" review)" = 1 ]; then
+    printf '\nReady for review; the live skill is unchanged. What it would become: msl diff %s --merge\n' "$name"
+    printf 'Then: msl update %s --apply [-m summary] [--fixes fb-…]   or   msl update %s --abort\n' "$name" "$name"
+    return 0
+  fi
+  update_apply "$name" "" ""
+}
+
+replay_resume() { # name continue|skip
+  local name="$1" wt id new todo
+  wt="$(merge_dir "$name")"
+  [ -d "$wt" ] || die "no update is waiting for $name"
+  id="$(rs_get "$name" current)"
+  [ -n "$id" ] || die "the update of $name is not stopped at a change. $(replay_where "$name")"
+  todo="$(rs_get "$name" todo)"
+  if [ "$2" = skip ]; then
+    gw "$wt" reset -q --hard >/dev/null 2>&1
+    rs_add "$name" skipped "$id"
+    printf '  %s: given up\n' "$(change_label "$name" "$id")"
+  else
+    if grep -rlE '^(<<<<<<<|>>>>>>>)( |$)' "$wt" --exclude-dir=.git >/dev/null 2>&1; then
+      die "unresolved <<<<<<< / >>>>>>> sections remain in $(tilde "$wt"); resolve them first"
+    fi
+    new="$(wt_commit "$wt" "$id")" || die "git could not record $id while updating $name; nothing was changed. Start over: msl update $name --abort"
+    if [ -n "$new" ]; then
+      rs_add "$name" rewritten "$id"; rs_set "$name" "at.$id" "$new"
+      printf '  %s: rewritten\n' "$(change_label "$name" "$id")"
+    else
+      rs_add "$name" adopted "$id"
+      printf '  %s: nothing left of it, the new upstream covers it\n' "$(change_label "$name" "$id")"
+    fi
+  fi
+  rs_set "$name" todo "$(printf '%s' "$todo" | sed 's/^[^ ]* *//')"
+  replay_run "$name"
+}
+
+# The replayed result becomes the next version.
+update_apply() { # name msg fixes
+  local name="$1" msg="$2" fixes="$3" wt rev v c id prev extra f summary="" list
+  wt="$(merge_dir "$name")"
+  [ -d "$wt" ] || die "no update is waiting for $name"
+  [ -z "$(rs_get "$name" todo)" ] || die "the update of $name is not finished. $(replay_where "$name")"
   if grep -rlE '^(<<<<<<<|>>>>>>>)( |$)' "$wt" --exclude-dir=.git >/dev/null 2>&1; then
-    die "unresolved conflict markers remain in $(tilde "$wt"); resolve them first"
+    die "unresolved <<<<<<< / >>>>>>> sections remain in $(tilde "$wt"); resolve them first"
   fi
   check_ids "$fixes" "$name"
-  # Apply only what was reviewed: the merge was prepared on your version, with the folder
-  # matching it. If either changed since (an edit during the review), stop.
-  if [ "$(git -C "$wt" rev-parse HEAD)" != "$(g rev-parse mine)" ] || [ "$(skill_state "$name")" != clean ]; then
-    die "$name changed while the merge was waiting for review, so nothing was applied and your changes are untouched. Start over: msl update $name --abort, keep or discard the new edits, then msl update $name"
+  # Apply only what was prepared on this version, with the folder matching it. If
+  # either changed since (an edit during the review), stop.
+  if [ "$(rs_get "$name" mine)" != "$(g rev-parse mine)" ] || [ "$(skill_state "$name")" != clean ]; then
+    die "$name changed while the update was waiting, so nothing was applied and your changes are untouched. Start over: msl update $name --abort, keep or discard the new edits, then msl update $name"
   fi
   rev="$(latest_upstream_rev)"
+  prev="$(current_version)"
   v="$(next_version)"
-  stage gw "$wt"
-  gw "$wt" commit -q --allow-empty -m "$v: took upstream $rev${msg:+; $msg}" -m "Upstream-Rev: $rev" || version_failed "$name"
-  c="$(git -C "$wt" rev-parse HEAD)"
-  drop_merge "$name"
-  g update-ref refs/heads/mine "$c"
+  # Edits made in the worktree during review are part of the result: one more change.
+  extra="$(wt_commit "$wt" "adjusted during review")" || version_failed "$name"
+  c="$(g commit-tree "$(git -C "$wt" rev-parse 'HEAD^{tree}')" -p mine -p upstream -m "$v: took upstream $rev${msg:+; $msg}" -m "Upstream-Rev: $rev")" || version_failed "$name"
+  g update-ref refs/heads/mine "$c" || version_failed "$name"
   tag_version "$name" "$v" >/dev/null || version_failed "$name"
+  # Bring the records in line with what happened to each change.
+  for id in $(rs_get "$name" kept) $(rs_get "$name" rewritten); do
+    c="$(rs_get "$name" "at.$id")"
+    if [ "$id" = rest ]; then
+      id="$(new_change "$name" "Earlier edits, carried as one block" "$v" "$c" "Edits kept before changes were recorded one by one, or made outside msl.")"
+    else
+      set_field "$(change_file "$name" "$id")" commit "$c"
+    fi
+    g update-ref "refs/msl/changes/$id" "$c"
+  done
+  for id in $(rs_get "$name" adopted); do
+    [ "$id" != rest ] || continue
+    end_change "$name" "$id" adopted "$v"
+    set_field "$(change_file "$name" "$id")" adopted_in "$rev"
+  done
+  for id in $(rs_get "$name" skipped); do [ "$id" = rest ] || end_change "$name" "$id" undone "$v"; done
+  for id in $(rs_get "$name" folded); do end_change "$name" "$id" folded "$v"; done
+  if [ -n "$extra" ]; then
+    id="$(new_change "$name" "${msg:-Adjusted while taking upstream $rev}" "$v" "$extra" "An edit made while reviewing the update.")"
+    g update-ref "refs/msl/changes/$id" "$extra"
+  fi
   [ -z "$fixes" ] || mark_applied "$fixes" "$v"
-  printf '%s: %s now runs upstream %s with your refinements\n' "$v" "$name" "$rev"
+  list="$(rs_get "$name" kept)";      [ -z "$list" ] || summary="$summary kept $(printf '%s' "$list" | sed 's/ /, /g');"
+  list="$(rs_get "$name" rewritten)"; [ -z "$list" ] || summary="$summary rewrote $(printf '%s' "$list" | sed 's/ /, /g');"
+  list="$(rs_get "$name" adopted)";   [ -z "$list" ] || summary="$summary dropped $(printf '%s' "$list" | sed 's/ /, /g') (the author's version already has it);"
+  list="$(rs_get "$name" skipped)";   [ -z "$list" ] || summary="$summary gave up $(printf '%s' "$list" | sed 's/ /, /g');"
+  summary="$(printf '%s' "$summary" | sed 's/^ //; s/;$//; s/rest/your earlier edits/g')"
+  drop_merge "$name"
+  printf '%s: %s now runs upstream %s with your changes%s\n' "$v" "$name" "$rev" "${summary:+ ($summary)}"
+  printf 'Read what the author changed against your own changes: msl diff %s %s %s. Undo this update: msl undo %s\n' "$name" "$prev" "$v" "$name"
 }
 
 # The changes you have made to a skill, and how each went.
