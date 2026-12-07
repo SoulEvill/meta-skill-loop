@@ -312,6 +312,63 @@ check "no lock is left behind" test ! -e "$HOME/.meta-skill-loop/lock"
 rm -rf "$HOME/.meta-skill-loop/hooks" "$HOME/hook.log"
 msl remove jsn >/dev/null; rm -rf "$HOME/.cursor/skills/jsn"
 
+echo "the record: changes and problems"
+skill "$HOME/.cursor/skills/rev" rev "List every issue, style first.
+
+Close with next steps."
+r1="$(echo "buried the bug" | msl feedback add rev -t "Nits first" | awk 'NR == 1 { print $1 }')"
+r2="$(echo "again" | msl feedback add rev -t "Nits again" | awk 'NR == 1 { print $1 }')"
+has "a problem groups entries" "$(msl problem add rev -t "Correctness buried under nits" --want "Correctness first; style only when asked." --entries "$r1,$r2")" "p1 recorded for rev"
+check "each entry points at its problem" grep -q '^problem: p1$' "$HOME/.meta-skill-loop/skills/rev/feedback/$r1.md"
+has "problem list shows it open, with what is wanted" "$(msl problem list rev)" "[open: 2 open, 0 fixed, 0 declined]"
+has "and the behavior wanted" "$(msl problem list rev)" "wanted: Correctness first; style only when asked."
+check "a problem needs a title" fails msl problem add rev --want x
+check "a problem only takes this skill's entries" fails msl problem add rev -t x --entries "$(fb 001)"
+check "assign rejects an unknown problem" fails msl problem assign rev p9 "$r1"
+sed 's/List every issue, style first./List correctness issues first./' "$HOME/.cursor/skills/rev/SKILL.md" > "$HOME/x" && mv "$HOME/x" "$HOME/.cursor/skills/rev/SKILL.md"
+out="$(msl keep rev -m "Correctness first" --why "Reviews buried real bugs under style nits." --fixes "$r1,$r2")"
+has "keep records the change" "$out" "recorded as change c1"
+cf="$HOME/.meta-skill-loop/skills/rev/changes/c1.md"
+check "the change records its title" grep -q '^title: Correctness first$' "$cf"
+check "the version that made it" grep -q '^version: v2$' "$cf"
+check "and the reason, as its body" grep -q '^Reviews buried real bugs under style nits.$' "$cf"
+has "the problem is now fixed" "$(msl problem list rev)" "[fixed: 0 open, 2 fixed, 0 declined]"
+has "changes lists it as held" "$(msl changes rev)" "c1    v2     local     Correctness first (no complaint since)"
+has "one change in full shows its reason and what it fixed" "$(msl changes rev c1)" "# feedback it fixed: $r1 $r2"
+r3="$(echo "still nits" | msl feedback add rev -t "Still nits" --problem p1 | awk 'NR == 1 { print $1 }')"
+has "the same complaint after the fix is a regression" "$(msl problem list rev)" "[regressed: 1 open, 2 fixed, 0 declined]"
+has "and counts against the change that fixed it" "$(msl changes rev)" "1 open complaint(s) since"
+check "feedback --problem rejects an unknown problem" fails_on x msl feedback add rev -t t --problem p9
+check "feedback --change rejects an unknown change" fails_on x msl feedback add rev -t t --change c9
+r4="$(echo "worse now" | msl feedback add rev -t "Change made it worse" --change c1 | awk 'NR == 1 { print $1 }')"
+has "an entry can name the change it complains about" "$(msl changes rev)" "2 open complaint(s) since"
+msl feedback mark "$r4" declined >/dev/null
+out="$(msl refine rev)"
+has "refine shows the problems" "$out" "p1  Correctness buried under nits  [regressed"
+has "refine shows the changes so far" "$out" "c1    v2     local     Correctness first"
+has "refine asks for the reason when keeping" "$out" '--why "<the behavior wanted, and why>"'
+out="$(msl refine rev --json)"
+check "refine --json is valid JSON" json_ok <<<"$out"
+has "refine --json has the problem states" "$out" '"problem_states":[{"id":"p1","state":"regressed","open":1,"applied":2,"declined":0}]'
+has "refine --json has the change outcomes" "$out" '"change_outcomes":[{"id":"c1","outcome":"regressed"'
+has "refine --json has the open feedback" "$out" "\"id\":\"$r3\""
+check "changes --json is valid JSON" json_ok <<<"$(msl changes rev --json)"
+check "problem list --json is valid JSON" json_ok <<<"$(msl problem list rev --json)"
+has "undo by change id" "$(msl undo rev c1)" 'v3: c1 ("Correctness first") undone for rev'
+has "the change is marked undone" "$(msl changes rev)" "c1    v2     undone    Correctness first (undone in v3)"
+check "undoing it twice is refused" fails msl undo rev c1
+check "and so is undoing its version again" fails msl undo rev v2
+has "undoing the undo brings the change back" "$(msl undo rev && msl changes rev)" "c1    v2     local"
+echo "Second change." >> "$HOME/.cursor/skills/rev/SKILL.md"
+has "a keep without a reason says to give one" "$(msl keep rev -m "second")" 'add --why "<reason>" next time'
+msl rollback rev v1 >/dev/null
+out="$(msl changes rev)"
+if grep -qF -- "c1    v2     undone" <<<"$out" && grep -qF -- "c2    v5     undone" <<<"$out"; then ok "rollback marks the changes made after that version undone"; else bad "rollback marks the changes made after that version undone" "$out"; fi
+msl rollback rev v5 >/dev/null
+out="$(msl changes rev)"
+if grep -qF -- "c1    v2     local" <<<"$out" && grep -qF -- "c2    v5     local" <<<"$out"; then ok "going forward again brings them back"; else bad "going forward again brings them back" "$out"; fi
+msl remove rev >/dev/null; rm -rf "$HOME/.cursor/skills/rev"
+
 echo "one folder per skill"
 skill "$HOME/.agents/skills/multi" multi
 skill "$HOME/.claude/skills/multi" multi

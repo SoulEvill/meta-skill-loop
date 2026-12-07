@@ -657,6 +657,187 @@ session_file() {
   printf '%s\n' "$HOME"/.claude/projects/*/"$CLAUDE_CODE_SESSION_ID".jsonl | newest
 }
 
+# ------------------------------------------------------------- the record ---
+# Besides feedback entries, each skill has:
+#   changes/cN.md    one per kept change: what it was, why, and how it went
+#                    (status: local | trial | offered | adopted | undone)
+#   problems/pN.md   a named group of entries: one complaint seen several times,
+#                    with the behavior wanted instead
+# An entry points at its problem (`problem: p1`) or at a change it complains about
+# (`change: c2`). What happened to a change or a problem is worked out from the
+# entries each time, never stored twice.
+
+# One line per entry: id, status, version number, fixed_in, problem, change, severity,
+# title (TAB-separated; "-" where empty). One awk, whatever the number of entries.
+entries_tsv() { # name
+  set -- "$(skill_dir "$1")"/feedback/fb-*.md
+  [ -f "$1" ] || return 0
+  awk '
+    function flush() { if (seen) print id "\t" st "\t" vn "\t" (fx == "" ? "-" : fx) "\t" (pr == "" ? "-" : pr) "\t" (ch == "" ? "-" : ch) "\t" (sev == "" ? "-" : sev) "\t" ti }
+    FNR == 1 { flush(); seen = 1; fm = ($0 == "---"); id = st = fx = pr = ch = sev = ti = ""; vn = 0; next }
+    fm && $0 == "---" { fm = 0; next }
+    fm && /^id: / { id = substr($0, 5) }
+    fm && /^status: / { st = substr($0, 9) }
+    fm && /^version: v/ { vn = substr($0, 11) + 0 }
+    fm && /^fixed_in: / { fx = substr($0, 11) }
+    fm && /^problem: / { pr = substr($0, 10) }
+    fm && /^change: / { ch = substr($0, 9) }
+    fm && /^severity: / { sev = substr($0, 11) }
+    fm && /^title: / { ti = substr($0, 8) }
+    END { flush() }' "$@"
+}
+
+record_files() { # name changes|problems -> its record files, in number order
+  local d f
+  d="$(skill_dir "$1")/$2"
+  [ -d "$d" ] || return 0
+  for f in "$d"/[cp][0-9]*.md; do [ -f "$f" ] && printf '%s\n' "$f"; done \
+    | awk -F/ '{ n = $NF; sub(/^[cp]/, "", n); print n + 0 "\t" $0 }' | sort -n | cut -f2-
+  return 0
+}
+change_file() { printf '%s\n' "$(skill_dir "$1")/changes/$2.md"; }
+problem_file() { printf '%s\n' "$(skill_dir "$1")/problems/$2.md"; }
+require_change() { [ -f "$(change_file "$1" "$2")" ] || die "$1 has no change $2 (msl changes $1)"; }
+require_problem() { [ -f "$(problem_file "$1" "$2")" ] || die "$1 has no problem $2 (msl problem list $1)"; }
+
+next_record_id() { # name changes|problems prefix
+  local last
+  last="$(record_files "$1" "$2" | tail -n 1)"
+  if [ -n "$last" ]; then last="$(basename "$last" .md)"; last="${last#?}"; fi
+  printf '%s%s\n' "$3" "$(( ${last:-0} + 1 ))"
+}
+
+# Record a kept change. Prints its id.
+new_change() { # name title version commit why [status]
+  local id f
+  id="$(next_record_id "$1" changes c)"
+  f="$(change_file "$1" "$id")"
+  mkdir -p "$(dirname "$f")"
+  {
+    printf -- '---\nid: %s\nskill: %s\ntitle: %s\nversion: %s\nat: %s\nstatus: %s\ncommit: %s\n---\n' \
+      "$id" "$1" "$2" "$3" "$(now)" "${6:-local}" "$4"
+    [ -z "$5" ] || printf '%s\n' "$5"
+  } > "$f"
+  printf '%s\n' "$id"
+}
+
+change_of_version() { # name vN -> the change that version introduced, if any
+  local f
+  while IFS= read -r f; do
+    if [ -n "$f" ] && [ "$(field "$f" version)" = "$2" ]; then field "$f" id; return 0; fi
+  done <<EOF
+$(record_files "$1" changes)
+EOF
+  return 0
+}
+
+is_active() { case "$1" in local|trial|offered) return 0 ;; esac; return 1; }
+
+# Changes that are part of your version right now, in the order they were made.
+active_changes() { # name
+  local f
+  while IFS= read -r f; do
+    [ -z "$f" ] || ! is_active "$(field "$f" status)" || field "$f" id
+  done <<EOF
+$(record_files "$1" changes)
+EOF
+  return 0
+}
+
+end_change() { # name id status by: the change stops being part of your version
+  local f
+  f="$(change_file "$1" "$2")"
+  [ "$(field "$f" status)" != "$3" ] || return 0
+  set_field "$f" was "$(field "$f" status)"
+  set_field "$f" status "$3"
+  set_field "$f" ended "$4"
+}
+
+revive_change() { # name id: it is part of your version again
+  local f was
+  f="$(change_file "$1" "$2")"
+  was="$(field "$f" was)"
+  set_field "$f" status "${was:-local}"
+  set_field "$f" was
+  set_field "$f" ended
+}
+
+# After a version that went back in history (undo, rollback): each change is active
+# exactly if it was at the version now restored. $2: the restored version's number,
+# $3: the new version that did it.
+settle_changes() { # name restored-number new-version
+  local f v e st
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    v="$(field "$f" version)"; v="${v#v}"; e="$(field "$f" ended)"; st="$(field "$f" status)"
+    if [ "$v" -gt "$2" ]; then
+      ! is_active "$st" || end_change "$1" "$(field "$f" id)" undone "$3"
+    elif [ "$st" = undone ]; then
+      case "$e" in v[0-9]*) [ "${e#v}" -le "$2" ] || revive_change "$1" "$(field "$f" id)" ;; esac
+    fi
+  done <<EOF
+$(record_files "$1" changes)
+EOF
+  return 0
+}
+
+# How each change went: "id TAB outcome TAB detail". held = no complaint since;
+# regressed = an open entry names it, or reopens a problem it fixed.
+change_outcomes() { # name
+  local f
+  { entries_tsv "$1"; echo "=changes"
+    while IFS= read -r f; do
+      [ -z "$f" ] || printf '%s\t%s\t%s\t%s\n' "$(field "$f" id)" "$(field "$f" status)" "$(field "$f" version)" "$(field "$f" ended)"
+    done <<EOF
+$(record_files "$1" changes)
+EOF
+  } | awk -F '\t' '
+    /^=changes$/ { part = 2; next }
+    part != 2 {
+      n++; st[n] = $2; vn[n] = $3; fx[n] = $4; pr[n] = $5; ch[n] = $6
+      if ($2 == "open" && $6 != "-") named[$6]++
+      if ($2 == "applied" && $4 != "-" && $5 != "-") fixedprob[$4] = fixedprob[$4] " " $5 " "
+      next
+    }
+    {
+      id = $1; status = $2; v = $3; ended = $4; vnum = substr(v, 2) + 0; bad = named[id] + 0
+      for (i = 1; i <= n; i++)
+        if (st[i] == "open" && pr[i] != "-" && vn[i] >= vnum && index(fixedprob[v], " " pr[i] " ")) bad++
+      if (status == "undone") print id "\tundone\tundone in " ended
+      else if (status == "adopted") print id "\tadopted\tthe author made this change (upstream " ended ")"
+      else if (bad) print id "\tregressed\t" bad " open complaint(s) since"
+      else if (status == "trial") print id "\ttrial\ton trial, no complaint so far"
+      else print id "\theld\tno complaint since"
+    }'
+}
+
+# What state each problem is in: "id TAB state TAB open TAB applied TAB declined".
+problem_states() { # name
+  local f
+  { entries_tsv "$1"; echo "=problems"
+    while IFS= read -r f; do [ -z "$f" ] || field "$f" id; done <<EOF
+$(record_files "$1" problems)
+EOF
+  } | awk -F '\t' '
+    /^=problems$/ { part = 2; next }
+    part != 2 {
+      p = $5; if (p == "-") next
+      if ($2 == "open") { o[p]++; if ($3 > maxopen[p]) maxopen[p] = $3 }
+      else if ($2 == "applied") { a[p]++; f = substr($4, 2) + 0; if (!(p in minfix) || f < minfix[p]) minfix[p] = f }
+      else if ($2 == "declined") d[p]++
+      next
+    }
+    {
+      p = $1
+      if (o[p] && a[p] && maxopen[p] >= minfix[p]) s = "regressed"
+      else if (o[p]) s = "open"
+      else if (a[p]) s = "fixed"
+      else if (d[p]) s = "declined"
+      else s = "empty"
+      print p "\t" s "\t" o[p] + 0 "\t" a[p] + 0 "\t" d[p] + 0
+    }'
+}
+
 # ---------------------------------------------------------------- launcher ---
 # ~/.meta-skill-loop/bin/msl is a tiny launcher, not a copy: it runs the msl inside
 # the installed meta-skill-loop skill, so updating the skill (npx skills update,
@@ -1030,7 +1211,7 @@ cmd_feedback() {
 }
 
 feedback_add() {
-  local name="${1:-}" title="" severity="P2" tool="" about="" session="" ver id file body src dest tracked="" extra="" k val base=""
+  local name="${1:-}" title="" severity="P2" tool="" about="" session="" ver id file body src dest tracked="" extra="" k val base="" problem="" change=""
   [ -n "$name" ] || die "usage: msl feedback add <name> -t <title> [--severity P0|P1|P2|P3|nit] [--tool T] [--version vN] [--session FILE|none] < body"
   shift
   while [ $# -gt 0 ]; do
@@ -1040,6 +1221,8 @@ feedback_add() {
       --tool) tool="${2:?}"; shift ;;
       --version) about="${2:?}"; shift ;;
       --session) session="${2:?}"; shift ;;
+      --problem) problem="${2:?}"; shift ;;
+      --change) change="${2:?}"; shift ;;
       --field)
         k="${2%%=*}"; val="${2#*=}"
         case "${2:?}" in *=*) ;; *) die "--field takes key=value" ;; esac
@@ -1064,6 +1247,8 @@ feedback_add() {
   if [ -z "$tool" ]; then
     if [ -n "${CLAUDECODE:-}${CLAUDE_CODE_SESSION_ID:-}" ]; then tool="claude-code"; else tool="unknown"; fi
   fi
+  [ -z "$problem" ] || require_problem "$name" "$problem"
+  [ -z "$change" ] || require_change "$name" "$change"
   body="$(cat)"
   [ -n "$(printf '%s' "$body" | tr -d '[:space:]')" ] || die "feedback body is empty (pass it on stdin)"
 
@@ -1105,6 +1290,8 @@ feedback_add() {
     [ -z "$session" ] || printf 'session: %s\n' "$session"
     printf 'severity: %s\nstatus: open\n' "$severity"
     [ -z "$base" ] || printf 'base: %s\n' "$base"
+    [ -z "$problem" ] || printf 'problem: %s\n' "$problem"
+    [ -z "$change" ] || printf 'change: %s\n' "$change"
     printf '%s' "$extra"
     printf -- '---\n%s\n' "$body"
   } > "$file"
@@ -1231,13 +1418,14 @@ cmd_diff() {
 }
 
 # Keep the live edits as the next version.
-cmd_keep() { # name -m summary [--fixes ids]
-  local name="${1:-}" msg="" fixes="" state v
-  [ -n "$name" ] || die "usage: msl keep <name> -m <summary> [--fixes fb-…,fb-…]"
+cmd_keep() { # name -m summary [--why reason] [--fixes ids]
+  local name="${1:-}" msg="" fixes="" why="" state v cid
+  [ -n "$name" ] || die "usage: msl keep <name> -m <summary> [--why <reason>] [--fixes fb-…,fb-…]"
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
       -m) msg="${2:?}"; shift ;;
+      --why) why="${2:?}"; shift ;;
       --fixes) fixes="${2:?}"; shift ;;
       *) die "keep: unknown option $1" ;;
     esac
@@ -1256,7 +1444,9 @@ cmd_keep() { # name -m summary [--fixes ids]
   autosave
   v="$(commit_version "$name" "$msg")" || version_failed "$name"
   [ -z "$fixes" ] || mark_applied "$fixes" "$v"
+  cid="$(new_change "$name" "$msg" "$v" "$(g rev-parse mine)" "$why")"
   printf '%s kept for %s%s\n' "$v" "$name" "${fixes:+ (applied $fixes)}"
+  printf 'recorded as change %s%s\n' "$cid" "$([ -n "$why" ] || printf ' (no reason given: add --why "<reason>" next time, so a later update can re-apply it)')"
 }
 
 cmd_discard() {
@@ -1364,34 +1554,63 @@ require_clean_for() { # name
   esac
 }
 
-# Undo one version, keeping everything after it.
-cmd_revert() { # name vN
-  local name="${1:-}" target="${2:-}" v ids
-  if [ -z "$name" ] || [ -z "$target" ]; then die "usage: msl revert <name> <vN>"; fi
+# Undo one version (vN) or one change (cN), keeping everything after it.
+cmd_revert() { # name vN|cN
+  local name="${1:-}" target="${2:-}" v ids cid="" commit label f
+  if [ -z "$name" ] || [ -z "$target" ]; then die "usage: msl undo <name> <vN|cN>"; fi
   use_skill "$name"
-  require_version "$target" "$name"
-  g merge-base --is-ancestor "$target" mine || die "$target is not in the history of the current version"
+  case "$target" in
+    c[0-9]*)
+      require_change "$name" "$target"
+      cid="$target"; f="$(change_file "$name" "$cid")"
+      is_active "$(field "$f" status)" || die "$cid is not part of $name's current version (it is $(field "$f" status)); nothing to undo"
+      commit="$(field "$f" commit)"; target="$(field "$f" version)"; label="$cid (\"$(field "$f" title)\")" ;;
+    *)
+      require_version "$target" "$name"
+      g merge-base --is-ancestor "$target" mine || die "$target is not in the history of the current version"
+      [ "$(g rev-list --parents -n 1 "$target" | wc -w | tr -d ' ')" -le 2 ] \
+        || die "$target took an upstream version; roll back to the version before it instead (msl rollback)"
+      [ "$target" != v1 ] || die "v1 is where the history starts; nothing to revert"
+      cid="$(change_of_version "$name" "$target")"
+      if [ -n "$cid" ] && [ "$(field "$(change_file "$name" "$cid")" status)" = undone ]; then
+        die "$target ($cid) is already undone, in $(field "$(change_file "$name" "$cid")" ended)"
+      fi
+      commit="$(g rev-parse "$target")"; label="$target"
+      # After an update a change is applied through a newer commit than the version that made it.
+      if [ -n "$cid" ]; then
+        f="$(change_file "$name" "$cid")"
+        if is_active "$(field "$f" status)"; then commit="$(field "$f" commit)"; fi
+      fi ;;
+  esac
   require_clean_for "$name"
-  [ "$(g rev-list --parents -n 1 "$target" | wc -w | tr -d ' ')" -le 2 ] \
-    || die "$target took an upstream version; roll back to the version before it instead (msl rollback)"
-  [ "$target" != v1 ] || die "v1 is where the history starts; nothing to revert"
-  if ! g revert --no-commit "$target" >/dev/null 2>&1; then
+  if ! g revert --no-commit "$commit" >/dev/null 2>&1; then
     g revert --abort >/dev/null 2>&1 || g read-tree -u --reset mine
-    die "undoing only $target conflicts with later versions; roll back to a version instead (msl rollback), or refine"
+    die "undoing only $label conflicts with later versions; roll back to a version instead (msl rollback), or refine"
   fi
   ids="$(fixed_in "$name" "$target" | tr '\n' ' ')"
   v="$(commit_version "$name" "reverted $target")" || { checkout_mine; version_failed "$name"; }
   # shellcheck disable=SC2086
   reopen $ids
-  printf '%s: %s undone for %s\n' "$v" "$target" "$name"
+  if [ -n "$cid" ] && is_active "$(field "$(change_file "$name" "$cid")" status)"; then
+    end_change "$name" "$cid" undone "$v"
+  else
+    # Undoing the version that undid a change brings that change back.
+    while IFS= read -r f; do
+      [ -z "$f" ] || [ "$(field "$f" status)" != undone ] || [ "$(field "$f" ended)" != "$target" ] || revive_change "$name" "$(field "$f" id)"
+    done <<EOF
+$(record_files "$name" changes)
+EOF
+  fi
+  printf '%s: %s undone for %s\n' "$v" "$label" "$name"
 }
 
 # "Undo that": with no version, the latest change. If the latest version took an
 # upstream update, that update is undone by going back to the version before it.
 cmd_undo() { # name [vN]
   local name="${1:-}" target="${2:-}" cur prev
-  [ -n "$name" ] || die "usage: msl undo <name> [vN]"
+  [ -n "$name" ] || die "usage: msl undo <name> [vN|cN]"
   use_skill "$name"
+  [ $# -le 2 ] || die "usage: msl undo <name> [vN|cN]"
   if [ -n "$target" ]; then cmd_revert "$name" "$target"; return 0; fi
   cur="$(current_version)"
   [ "$cur" != v1 ] || die "$name is at v1, where its history starts; there is nothing to undo"
@@ -1430,6 +1649,7 @@ cmd_rollback() { # name vN [--yes]
   v="$(commit_version "$name" "rolled back to $target")" || { checkout_mine; version_failed "$name"; }
   # shellcheck disable=SC2086
   reopen $ids
+  settle_changes "$name" "${target#v}" "$v"
   printf '%s: %s now has the content of %s\n' "$v" "$name" "$target"
 }
 
@@ -1594,15 +1814,165 @@ update_apply() { # name msg fixes
   printf '%s: %s now runs upstream %s with your refinements\n' "$v" "$name" "$rev"
 }
 
+# The changes you have made to a skill, and how each went.
+cmd_changes() { # name [cN] [--json]
+  local name="" one="" json=0 f id out files=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --json) json=1 ;; -*) die "changes: unknown option $1" ;; *) if [ -z "$name" ]; then name="$1"; else one="$1"; fi ;; esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: msl changes <name> [cN] [--json]"
+  use_skill "$name"
+  if [ -n "$one" ]; then
+    require_change "$name" "$one"
+    f="$(change_file "$name" "$one")"
+    cat "$f"
+    printf '\n# how it went: %s\n' "$(change_outcomes "$name" | awk -F '\t' -v id="$one" '$1 == id { print $3 }')"
+    printf '# feedback it fixed: %s\n' "$(fixed_in "$name" "$(field "$f" version)" | tr '\n' ' ')"
+    printf '# the edit itself: msl git %s show %s\n' "$name" "$(field "$f" commit)"
+    return 0
+  fi
+  out="$(change_outcomes "$name")"
+  files="$(record_files "$name" changes)"
+  if [ "$json" = 1 ]; then
+    json_head; printf '"skill":"%s","changes":[' "$name"
+    [ -z "$files" ] || printf '%s\n' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    printf '],"outcomes":'
+    printf '%s' "$out" | tsv_json id outcome detail
+    printf '}\n'
+    return 0
+  fi
+  [ -n "$files" ] || { printf '(no changes recorded for %s yet)\n' "$name"; return 0; }
+  printf '  %-5s %-6s %-9s %s\n' ID VER STATUS CHANGE
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    id="$(field "$f" id)"
+    printf '  %-5s %-6s %-9s %s (%s)\n' "$id" "$(field "$f" version)" "$(field "$f" status)" "$(field "$f" title)" \
+      "$(printf '%s\n' "$out" | awk -F '\t' -v id="$id" '$1 == id { print $3 }')"
+  done <<EOF
+$files
+EOF
+  printf '\nOne change in full, with its reason: msl changes %s <cN>. Undo one: msl undo %s <cN>.\n' "$name" "$name"
+}
+
+# Problems: a named group of feedback entries, with the behavior wanted instead.
+cmd_problem() {
+  local sub="${1:-}"
+  [ $# -eq 0 ] || shift
+  case "$sub" in
+    add) problem_add "$@" ;;
+    assign) problem_assign "$@" ;;
+    list) problem_list "$@" ;;
+    *) die "usage: msl problem add <name> -t <title> [--want <behavior>] [--entries fb-…,fb-…] | assign <name> <pN> <fb-…,fb-…> | list <name> [--json]" ;;
+  esac
+}
+
+problem_add() {
+  local name="${1:-}" title="" want="" entries="" id f
+  [ -n "$name" ] || die "usage: msl problem add <name> -t <title> [--want <behavior>] [--entries fb-…,fb-…]"
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -t|--title) title="${2:?}"; shift ;;
+      --want) want="${2:?}"; shift ;;
+      --entries) entries="${2:?}"; shift ;;
+      *) die "problem add: unknown option $1" ;;
+    esac
+    shift
+  done
+  use_skill "$name"
+  title="$(printf '%s' "$title" | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+  [ -n "$title" ] || die "problem add needs a one-line title: -t \"<the complaint, in a few words>\""
+  check_ids "$entries" "$name"
+  id="$(next_record_id "$name" problems p)"
+  f="$(problem_file "$name" "$id")"
+  mkdir -p "$(dirname "$f")"
+  {
+    printf -- '---\nid: %s\nskill: %s\ntitle: %s\nat: %s\n---\n' "$id" "$name" "$title" "$(now)"
+    [ -z "$want" ] || printf '%s\n' "$want"
+  } > "$f"
+  [ -z "$entries" ] || problem_assign "$name" "$id" "$entries" >/dev/null
+  printf '%s recorded for %s: %s%s\n' "$id" "$name" "$title" "${entries:+ ($entries)}"
+}
+
+problem_assign() { # name pN ids
+  local name="${1:-}" pid="${2:-}" ids="${3:-}" id
+  if [ -z "$name" ] || [ -z "$pid" ] || [ -z "$ids" ]; then die "usage: msl problem assign <name> <pN> <fb-…,fb-…>"; fi
+  use_skill "$name"
+  require_problem "$name" "$pid"
+  check_ids "$ids" "$name"
+  for id in $(printf '%s' "$ids" | tr ',' ' '); do set_field "$(feedback_file "$id")" problem "$pid"; done
+  printf '%s -> %s\n' "$ids" "$pid"
+}
+
+problem_list() { # name [--json]
+  local name="" json=0 f id states files line
+  while [ $# -gt 0 ]; do
+    case "$1" in --json) json=1 ;; -*) die "problem list: unknown option $1" ;; *) name="$1" ;; esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: msl problem list <name> [--json]"
+  use_skill "$name"
+  states="$(problem_states "$name")"
+  files="$(record_files "$name" problems)"
+  if [ "$json" = 1 ]; then
+    json_head; printf '"skill":"%s","problems":[' "$name"
+    [ -z "$files" ] || printf '%s\n' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    printf '],"states":'
+    printf '%s' "$states" | tsv_json id state open:n applied:n declined:n
+    printf '}\n'
+    return 0
+  fi
+  [ -n "$files" ] || { printf '(no problems recorded for %s yet)\n' "$name"; return 0; }
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    id="$(field "$f" id)"
+    line="$(printf '%s\n' "$states" | awk -F '\t' -v id="$id" '$1 == id { printf "%s: %d open, %d fixed, %d declined", $2, $3, $4, $5 }')"
+    printf '%s  %s  [%s]\n' "$id" "$(field "$f" title)" "$line"
+    awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; next } !fm && NF { print "    wanted: " $0 }' "$f"
+  done <<EOF
+$files
+EOF
+}
+
 # "Make it better": everything needed to propose a change, in one call. Read-only.
-cmd_refine() { # name
-  local name="${1:-}" state ver notes open
-  [ -n "$name" ] || die "usage: msl refine <name>"
+cmd_refine() { # name [--json]
+  local name="" json=0 state ver notes open f files=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --json) json=1 ;; -*) die "refine: unknown option $1" ;; *) name="$1" ;; esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: msl refine <name> [--json]"
   use_skill "$name"
   state="$(skill_state "$name")"
   [ "$state" != changed ] || autosave
-  ver="$(current_version)"; [ "$state" != changed ] || ver="$ver*"
+  ver="$(current_version)"
   open="$(count_open "$name")"
+  if [ "$json" = 1 ]; then
+    json_head
+    printf '"skill":"%s","version":"%s","state":"%s","path":' "$name" "$ver" "$state"
+    printf '%s\n' "$PRIMARY" | tsv_json p | sed 's/^\[{"p"://; s/}\]$//'
+    printf ',"feedback":['
+    while IFS= read -r f; do
+      [ -z "$f" ] || [ "$(field "$f" status)" != open ] || files="$files$f$NL"
+    done <<EOF
+$(feedback_files "$name")
+EOF
+    [ -z "$files" ] || printf '%s' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    printf '],"problems":['
+    files="$(record_files "$name" problems)"
+    [ -z "$files" ] || printf '%s\n' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    printf '],"problem_states":'
+    problem_states "$name" | tsv_json id state open:n applied:n declined:n
+    printf ',"changes":['
+    files="$(record_files "$name" changes)"
+    [ -z "$files" ] || printf '%s\n' "$files" | { set --; while IFS= read -r f; do set -- "$@" "$f"; done; records_json "$@"; }
+    printf '],"change_outcomes":'
+    change_outcomes "$name" | tsv_json id outcome detail
+    printf '}\n'
+    return 0
+  fi
+  [ "$state" != changed ] || ver="$ver*"
   printf '# %s: %s, %s, %s open feedback\n' "$name" "$ver" "$state" "$open"
   printf 'folder: %s\n' "$PRIMARY"
   [ -z "$(source_of "$name")" ] || printf 'source: %s\n' "$(source_of "$name")"
@@ -1610,16 +1980,26 @@ cmd_refine() { # name
   if [ -n "$notes" ]; then
     printf '\n## Deal with this first\n%s\n' "$notes"
   fi
+  if [ -n "$(record_files "$name" problems)" ]; then
+    printf '\n## Problems (entries already grouped; "regressed" came back after a fix)\n'
+    problem_list "$name"
+  fi
   printf '\n## Open feedback\n'
   feedback_list "$name"
-  printf '\n## Versions so far\n'
-  cmd_history "$name" | sed '1,2d'
+  if [ -n "$(record_files "$name" changes)" ]; then
+    printf '\n## Changes so far (do not repeat one that was undone or regressed)\n'
+    cmd_changes "$name" | sed '$d' | sed '$d'
+  else
+    printf '\n## Versions so far\n'
+    cmd_history "$name" | sed '1,2d'
+  fi
   printf '\n## Next\n'
   if [ "$open" = 0 ]; then
     printf 'Nothing is open. Refine only if the user names a change they want.\n'
   fi
+  printf 'Group open entries that are the same complaint: msl problem add %s -t "<complaint>" --want "<behavior wanted>" --entries <fb-ids>\n' "$name"
   printf 'Propose the smallest edit and show it to the user. After they approve: edit the files in the folder above,\n'
-  printf 'check with: msl diff %s, then: msl keep %s -m "<what changed>" --fixes <fb-ids>\n' "$name" "$name"
+  printf 'check with: msl diff %s, then: msl keep %s -m "<what changed>" --why "<the behavior wanted, and why>" --fixes <fb-ids>\n' "$name" "$name"
 }
 
 cmd_git() { use_skill "${1:?usage: msl git <name> <git args…>}"; shift; g "$@"; }
@@ -1659,7 +2039,7 @@ main() {
   local cmd="${1:-help}"
   [ $# -eq 0 ] || shift
   case "$cmd" in
-    init|add|link|remove|status|path|feedback|refine|diff|keep|discard|restore|history|undo|revert|rollback|update|git) ;;
+    init|add|link|remove|status|path|feedback|problem|changes|refine|diff|keep|discard|restore|history|undo|revert|rollback|update|git) ;;
     version|--version|help|-h|--help) ;;
     *) usage >&2; exit 2 ;;
   esac
@@ -1682,6 +2062,8 @@ main() {
     rollback) cmd_rollback "$@" ;;
     undo) cmd_undo "$@" ;;
     refine) cmd_refine "$@" ;;
+    changes) cmd_changes "$@" ;;
+    problem) cmd_problem "$@" ;;
     update) cmd_update "$@" ;;
     git) cmd_git "$@" ;;
     version|--version) echo "$MSL_VERSION" ;;
