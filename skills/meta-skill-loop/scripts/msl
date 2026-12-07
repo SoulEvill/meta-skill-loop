@@ -102,6 +102,11 @@ fm_get() {
 }
 
 # `key: value` fields in msl's own files (workspace.yaml, skill.yaml, feedback frontmatter).
+# An option's value must be there: need "$@" with the option first.
+need() { if [ $# -lt 2 ] || [ -z "$2" ]; then die "$1 needs a value"; fi; }
+# One line, no tabs: titles and summaries end up in headers and tab-separated lists.
+oneline() { printf '%s' "$1" | tr '\t\n\r' '   ' | sed 's/^ *//; s/ *$//'; }
+
 field() { awk -v k="$2" 'index($0, k ": ") == 1 { print substr($0, length(k) + 3); exit }' "$1"; }
 
 # Set `key: value` in a feedback file's frontmatter (added if absent), or delete it (no value).
@@ -165,14 +170,46 @@ tsv_json() {
 records_json() {
   [ $# -gt 0 ] || return 0
   awk "$JSON_ESC"'
-    function trim(t) { while (substr(t, 1, 2) == "\\n") t = substr(t, 3); while (substr(t, length(t) - 1) == "\\n") t = substr(t, 1, length(t) - 2); return t }
-    function endsec() { if (sec != "") secs = secs (secs == "" ? "" : ",") "\"" esc(sec) "\":\"" trim(sectext) "\""; sec = ""; sectext = "" }
-    function flush() {
+    # Lines a..b of an array as one JSON string, without blank lines at either end.
+    function text(arr, n,   a, b, i, o) {
+      a = 1; b = n
+      while (a <= b && arr[a] ~ /^[ \t]*$/) a++
+      while (b >= a && arr[b] ~ /^[ \t]*$/) b--
+      o = ""
+      for (i = a; i <= b; i++) o = o (i > a ? "\\n" : "") esc(arr[i])
+      return o
+    }
+    # "## What happened" -> what_happened. Letters of any language are kept.
+    function seckey(h,   i, c, o, u) {
+      h = tolower(h); o = ""; u = 0
+      for (i = 1; i <= length(h); i++) {
+        c = substr(h, i, 1)
+        if (c ~ /[a-z0-9]/ || c > "~") { o = o c; u = 0 }
+        else if (!u && o != "") { o = o "_"; u = 1 }
+      }
+      sub(/_$/, "", o)
+      return o
+    }
+    function endsec(   t) {
+      if (sec == "") return
+      t = text(sl, ns)
+      # The same heading twice: one section, the texts one after the other.
+      if (sec in stext) stext[sec] = stext[sec] "\\n\\n" t
+      else { sorder[++nsec] = sec; stext[sec] = t }
+      sec = ""; ns = 0
+    }
+    function flush(   i, secs) {
       if (!seen) return
       endsec()
-      printf "%s{%s%s\"body\":\"%s\",\"sections\":{%s}}", (n++ ? "," : ""), hdr, (hdr == "" ? "" : ","), trim(body), secs
+      secs = ""
+      for (i = 1; i <= nsec; i++) secs = secs (i > 1 ? "," : "") "\"" esc(sorder[i]) "\":\"" stext[sorder[i]] "\""
+      printf "%s{%s%s\"body\":\"%s\",\"sections\":{%s}}", (n++ ? "," : ""), hdr, (hdr == "" ? "" : ","), text(bl, nb), secs
     }
-    FNR == 1 { flush(); seen = 1; fm = ($0 == "---"); hdr = body = secs = sec = sectext = ""; if (fm) next }
+    FNR == 1 {
+      flush(); seen = 1; fm = ($0 == "---"); hdr = sec = ""; nb = ns = nsec = 0
+      split("", stext); split("", sorder)
+      if (fm) next
+    }
     fm && $0 == "---" { fm = 0; next }
     fm {
       i = index($0, ": ")
@@ -181,9 +218,9 @@ records_json() {
     }
     {
       sub(/\r$/, "")
-      body = body (body == "" ? "" : "\\n") esc($0)
-      if ($0 ~ /^## /) { endsec(); sec = tolower(substr($0, 4)); gsub(/[^a-z0-9]+/, "_", sec); sub(/^_/, "", sec); sub(/_$/, "", sec) }
-      else if (sec != "") sectext = sectext (sectext == "" ? "" : "\\n") esc($0)
+      bl[++nb] = $0
+      if ($0 ~ /^## /) { endsec(); sec = seckey(substr($0, 4)); ns = 0 }
+      else if (sec != "") sl[++ns] = $0
     }
     END { flush() }' "$@"
 }
@@ -194,21 +231,24 @@ json_head() { printf '{"msl":"%s","format":%s,' "$MSL_VERSION" "$MSL_FORMAT"; }
 # An executable ~/.meta-skill-loop/hooks/<event> runs once the command that caused
 # the event has finished, with the event name, the skill, and an id as arguments:
 # `feedback <skill> <fb-id>` after an entry is logged, `version <skill> <vN>` after a
-# new version. A hook may call msl (those calls raise no further events), and it
-# can't make an msl command fail.
+# new version (v1 included). Hooks run after the command has released the workspace,
+# so a slow hook holds nobody up. A hook may call msl (those calls raise no further
+# events), and it can't make an msl command fail.
 queue_hook() {
   [ -z "${MSL_IN_HOOK:-}" ] || return 0
   [ -x "$MSL_HOME/hooks/$1" ] || return 0
   printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$MSL_HOME/lock/events"
 }
 
-run_hooks() {
+run_hooks() { # events, one per line: event TAB skill TAB id
   local ev skill id
-  [ -f "$MSL_HOME/lock/events" ] || return 0
   while IFS="$TAB" read -r ev skill id; do
+    [ -n "$ev" ] || continue
     env MSL_HOME="$MSL_HOME" MSL_IN_HOOK=1 "$MSL_HOME/hooks/$ev" "$ev" "$skill" "$id" </dev/null >&2 \
       || warn "the $ev hook failed (ignored): $MSL_HOME/hooks/$ev"
-  done < "$MSL_HOME/lock/events"
+  done <<EOF
+$1
+EOF
 }
 
 # ---------------------------------------------------------------- workspace ---
@@ -220,8 +260,7 @@ ensure_ws() { [ -f "$MSL_HOME/workspace.yaml" ] || cmd_init >/dev/null; }
 # One msl command at a time: two sessions (or a keep and a diff) must never interleave
 # on the same files. A lock left behind by a process that no longer runs is cleared.
 lock_workspace() {
-  local d="$MSL_HOME/lock" n=0 pid
-  [ -z "${MSL_IN_HOOK:-}" ] || return 0   # a hook runs inside the command that holds the lock
+  local d="$MSL_HOME/lock" n=0 pid nopid=0
   mkdir -p "$MSL_HOME"
   until mkdir "$d" 2>/dev/null; do
     pid="$(cat "$d/pid" 2>/dev/null || true)"
@@ -238,6 +277,15 @@ lock_workspace() {
         mv "$d/pid.$$" "$d/pid" 2>/dev/null || true
       fi
     fi
+    # A lock with no owner written in it: a holder writes its pid at once, so after
+    # five seconds without one it was killed in between. Set the lock aside (one waiter
+    # wins the rename) and try again.
+    if [ -z "$pid" ]; then nopid=$((nopid + 1)); else nopid=0; fi
+    if [ "$nopid" -ge 50 ] && [ ! -f "$d/pid" ]; then
+      if mv "$d" "$d.dead.$$" 2>/dev/null; then rm -rf "$d.dead.$$"; fi
+      nopid=0
+      continue
+    fi
     n=$((n + 1))
     [ "$n" -lt 600 ] || die "another msl command has been running for a minute (pid ${pid:-?}); try again when it's done"
     sleep 0.1
@@ -246,7 +294,12 @@ lock_workspace() {
   trap unlock_workspace EXIT
 }
 
-unlock_workspace() { run_hooks || true; rm -rf "$MSL_HOME/lock"; }
+unlock_workspace() {
+  local events=""
+  [ ! -f "$MSL_HOME/lock/events" ] || events="$(cat "$MSL_HOME/lock/events")"
+  rm -rf "$MSL_HOME/lock"
+  [ -z "$events" ] || run_hooks "$events" || true
+}
 
 new_ws_id() {
   local id=""
@@ -338,7 +391,13 @@ lock_info() {
 skill_dir() { printf '%s\n' "$MSL_HOME/skills/$1"; }
 meta_file() { printf '%s\n' "$MSL_HOME/skills/$1/skill.yaml"; }
 is_managed() { [ -f "$(meta_file "$1")" ]; }
-require_managed() { is_managed "$1" || die "'$1' is not managed yet; add it with: msl add $1"; }
+require_managed() {
+  local k
+  is_managed "$1" && return 0
+  k="$(key_for "$1")"
+  [ -z "$k" ] || die "'$1' is tracked here as '$k': use that name (msl status $k)"
+  die "'$1' is not tracked yet; start with: msl add $1"
+}
 meta_get() { field "$(meta_file "$1")" "$2"; }
 
 meta_path() { untilde "$(meta_get "$1" path)"; }
@@ -347,6 +406,26 @@ meta_path() { untilde "$(meta_get "$1" path)"; }
 # name given with `msl add <path> --as <key>` when two skills share a name. The name
 # the skill is installed under (what the skills CLI knows it by) is kept separately.
 skill_name() { local n; n="$(meta_get "$1" skill)"; printf '%s\n' "${n:-$1}"; }
+
+# The key of the tracked skill a name or a folder belongs to, when that isn't the name
+# itself: a skill tracked with --as, asked for by its installed name or by its path.
+key_for() { # name-or-path
+  local tracked p phys k
+  tracked="$(managed_folders)"
+  if [ -f "$1/SKILL.md" ]; then
+    tracked_as "$(abspath "$1")" "$tracked"
+    return 0
+  fi
+  case "$1" in */*|'') return 0 ;; esac
+  while IFS="$TAB" read -r p phys; do
+    [ -n "$p" ] || continue
+    k="$(tracked_as "$phys" "$tracked")"
+    if [ -n "$k" ]; then printf '%s\n' "$k"; return 0; fi
+  done <<EOF
+$(install_paths "$1")
+EOF
+  return 0
+}
 
 # Every folder a tracked skill is loaded from, as "physical-dir TAB key".
 managed_folders() {
@@ -432,8 +511,19 @@ is_dirty() { [ "$(live_tree)" != "$(mine_tree)" ]; }
 upstream_revs() { has_upstream || return 0; g log upstream --format=%B | awk '/^Upstream-Rev: /{ print $2 }'; }
 upstream_trees() { has_upstream || return 0; g log upstream --format=%T; }
 latest_upstream_rev() { upstream_revs | sed -n 1p; }
+# The published version (a commit on `upstream`) a version of yours is built on. Each
+# version says so in a "Base:" line, because history alone can't: going back to a
+# version from before an update also goes back to the upstream it was built on. Versions
+# from before 0.4 have no such line; for them it is the last upstream in their history.
+base_commit() { # [version or commit, default: your current version]
+  local c="${1:-mine}" b
+  b="$(g log -1 --format=%B "$c" | awk '/^Base: / { b = $2 } END { if (b != "") print b }')"
+  if [ -n "$b" ] && g cat-file -e "$b^{commit}" 2>/dev/null; then printf '%s\n' "$b"; else g merge-base "$c" upstream; fi
+}
+# Is the newest recorded upstream the one your version is built on?
+upstream_taken() { [ "$(base_commit)" = "$(g rev-parse upstream)" ]; }
 # The upstream revision your current version is based on.
-base_rev() { g log -1 --format=%B "$(g merge-base mine upstream)" | awk '/^Upstream-Rev: /{ print $2 }'; }
+base_rev() { g log -1 --format=%B "$(base_commit)" | awk '/^Upstream-Rev: /{ print $2 }'; }
 
 # The installer revision msl has last seen for a skills-cli skill. Every revision is
 # acknowledged when seen, even one that changed nothing msl tracks (only a dotfile),
@@ -503,12 +593,8 @@ lost_edits() {
   ! g log mine --format=%T | grep -x "$t" >/dev/null
 }
 
-# Does your version differ from the upstream it was last merged with?
-has_refinements() {
-  local base
-  base="$(g merge-base mine upstream)"
-  [ "$(mine_tree)" != "$(g rev-parse "$base^{tree}")" ]
-}
+# Does your version differ from the upstream it is built on?
+has_refinements() { [ "$(mine_tree)" != "$(g rev-parse "$(base_commit)^{tree}")" ]; }
 
 # Put `mine` into the live folder.
 checkout_mine() {
@@ -527,11 +613,16 @@ tag_version() { # name v
 }
 
 # Commit the live folder as the next version. Prints the version.
-commit_version() { # name message
-  local v
+commit_version() { # name message [base commit, when it changes]
+  local v b=""
   v="$(next_version)"
   stage g
-  g commit -q --allow-empty -m "$v: $2" || { g read-tree mine; return 1; }
+  if has_upstream; then b="${3:-$(base_commit)}"; fi
+  if [ -n "$b" ]; then
+    g commit -q --allow-empty -m "$v: $2" -m "Base: $b" || { g read-tree mine; return 1; }
+  else
+    g commit -q --allow-empty -m "$v: $2" || { g read-tree mine; return 1; }
+  fi
   tag_version "$1" "$v"
 }
 
@@ -540,7 +631,7 @@ take_upstream() { # name subject
   local v rev c
   v="$(next_version)"
   rev="$(latest_upstream_rev)"
-  c="$(g commit-tree 'upstream^{tree}' -p mine -p upstream -m "$v: $2" -m "Upstream-Rev: $rev")" || return 1
+  c="$(g commit-tree 'upstream^{tree}' -p mine -p upstream -m "$v: $2" -m "Upstream-Rev: $rev${NL}Base: $(g rev-parse upstream)")" || return 1
   g update-ref refs/heads/mine "$c" || return 1
   tag_version "$1" "$v"
 }
@@ -934,6 +1025,38 @@ tracked_as() {
   printf '%s\n' "$2" | awk -F '\t' -v d="$1" '$1 == d { print $2; exit }'
 }
 
+# Is this folder some version of the current skill (use_skill first)? Then it is a
+# copy of it (an older or reinstalled one), not another skill with the same name.
+is_copy() { # folder
+  local t
+  t="$(tree_of_dir "$1")" || return 1
+  { g log mine --format=%T; upstream_trees; } | grep -x "$t" >/dev/null
+}
+
+# The tracked skill an untracked folder is a copy of, if any.
+copy_of() { # installed-name physical-dir
+  local k
+  for k in $(managed_names | tr '\n' ' '); do
+    [ "$(skill_name "$k")" = "$1" ] || continue
+    if ( use_skill "$k"; is_copy "$2" ); then printf '%s\n' "$k"; return 0; fi
+  done
+  return 0
+}
+
+# Copies of a tracked skill that msl has no record of yet: "path TAB physical-dir".
+stray_copies() { # key
+  local tracked p phys
+  tracked="$(managed_folders)"
+  while IFS="$TAB" read -r p phys; do
+    [ -n "$p" ] || continue
+    [ -z "$(tracked_as "$phys" "$tracked")" ] || continue
+    if is_copy "$phys"; then printf '%s\t%s\n' "$p" "$phys"; fi
+  done <<EOF
+$(install_paths "$(skill_name "$1")")
+EOF
+  return 0
+}
+
 list_installed() {
   local found=0 new=0 name path mark rows="" tracked key
   tracked="$(managed_folders)"
@@ -943,8 +1066,12 @@ list_installed() {
     if own_skill "$name" && [ -z "$key" ]; then continue; fi
     found=$((found + 1))
     if [ -n "$key" ]; then
-      mark="managed"; [ "$key" = "$name" ] || name="$name (as $key)"
-    else mark="new"; new=$((new + 1)); fi
+      mark="tracked"; [ "$key" = "$name" ] || name="$name (as $key)"
+    else
+      key="$(copy_of "$name" "$path")"
+      if [ -n "$key" ]; then mark="copy"; name="$name (of $key: msl link $key)"
+      else mark="new"; new=$((new + 1)); fi
+    fi
     rows="$rows$(printf '%-8s %-28s %s' "$mark" "$name" "$(tilde "$path")")
 "
   done <<EOF
@@ -955,17 +1082,29 @@ EOF
   else
     printf '%s' "$rows" | LC_ALL=C sort -s -k1,1r -k2,2
     if [ "$found" = 1 ]; then printf '\n1 skill folder found' ; else printf '\n%s skill folders found' "$found"; fi
-    printf ', %s not managed yet. Add one: msl add <name>\n' "$new"
+    printf ', %s not tracked yet. Track one: msl add <name>\n' "$new"
   fi
   leftover_notes
+}
+
+# The skills CLI lock has one entry per name. Does it describe another folder than
+# this one: the CLI's own ~/.agents/skills/<name>, or a skill already tracked from it?
+lock_spoken_for() { # installed-name physical-dir
+  local k canon
+  canon="$(abspath "$HOME/.agents/skills/$1" 2>/dev/null || true)"
+  if [ -n "$canon" ] && [ "$canon" != "$2" ]; then return 0; fi
+  for k in $(managed_names | tr '\n' ' '); do
+    if [ "$(skill_name "$k")" = "$1" ] && [ "$(meta_get "$k" kind)" = skills-cli ]; then return 0; fi
+  done
+  return 1
 }
 
 cmd_add() {
   local target="" kind="" url="" spath="" rev="" name="" key="" dir="" primary="" first="" found agents here real p phys links="" notes=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --kind) kind="${2:?--kind needs a value}"; shift ;;
-      --as) key="${2:?--as needs a name}"; shift ;;
+      --kind) need "$@"; kind="$2"; shift ;;
+      --as) need "$@"; key="$2"; shift ;;
       -*) die "add: unknown option $1" ;;
       *) target="$1" ;;
     esac
@@ -987,7 +1126,7 @@ cmd_add() {
     if [ -n "$dir" ] && [ "$(abspath "$(meta_path "$key")" || true)" != "$dir" ]; then
       die "'$key' is already tracked, from $(tilde "$(meta_path "$key")"). To track this one too, give it its own name here: msl add $(tilde "$dir") --as <name>"
     fi
-    die "'$key' is already managed (msl status $key)"
+    die "'$key' is already tracked (msl status $key)"
   fi
 
   # Its one real folder: the path given, else the one in ~/.agents/skills (which Cursor
@@ -1010,6 +1149,8 @@ EOF
   [ -n "$primary" ] || die "no installed skill is named '$name'. List the installed ones: msl add. Or give its folder: msl add <path>"
   here="$(location "$primary")"
   real="$(abspath "$primary")"
+  p="$(tracked_as "$real" "$(managed_folders)")"
+  [ -z "$p" ] || die "$(tilde "$primary") is already tracked, as '$p' (msl status $p)"
 
   # Every other place it's installed is a link to that folder, a separate identical
   # copy (both recorded, so msl link can make every tool load the one folder), or a
@@ -1023,7 +1164,7 @@ EOF
       links="$links$p$NL"
       notes="${notes}note: $(tilde "$p") is a separate copy of it. So that one edit reaches every tool, link it to the folder above (the copy is set aside, not deleted): msl link $name$NL"
     else
-      notes="${notes}note: $(tilde "$p") is a different skill with the same name; it is not managed and will not be touched.$NL"
+      notes="${notes}note: $(tilde "$p") is a different skill with the same name; it is not tracked and will not be touched.$NL"
       notes="${notes}      To track that one too, under its own name: msl add $(tilde "$p") --as <name>$NL"
     fi
   done <<EOF
@@ -1034,7 +1175,7 @@ EOF
   # is global and keyed by name, so it only speaks for a folder the CLI installed
   # (directly in a user-level skills folder), not a same-named skill in a project.
   if [ -z "$kind" ]; then
-    if [ -n "$(lock_info "$name" url)" ] && in_user_root "$primary"; then kind="skills-cli"; else kind="local"; fi
+    if [ -n "$(lock_info "$name" url)" ] && in_user_root "$primary" && ! lock_spoken_for "$name" "$real"; then kind="skills-cli"; else kind="local"; fi
   fi
   case "$kind" in
     local) ;;
@@ -1065,6 +1206,7 @@ EOF
     g commit -q --allow-empty -m "v1: added to meta-skill-loop"
   fi
   g tag v1
+  queue_hook version "$name" v1
 
   printf 'added %s (%s%s) as v1\n  %s\n%s' "$name" "$kind" "${url:+, from $(source_of "$name")}" "$(tilde "$PRIMARY")" "$notes"
   return 0
@@ -1085,15 +1227,23 @@ EOF
 # Make every other install location of a skill a link to its one folder, so an edit
 # reaches every tool. A separate copy is moved aside into the archive, never deleted.
 cmd_link() {
-  local name="${1:-}" l dest n=0 note
+  local name="${1:-}" l dest n=0 note p phys
   [ -n "$name" ] || die "usage: msl link <name>"
   use_skill "$name"
   [ -d "$PRIMARY" ] || die "skill folder missing: $PRIMARY"
+  # Copies that turned up since the skill was added are recorded first.
+  while IFS="$TAB" read -r p phys; do
+    [ -n "$p" ] || continue
+    if grep '^links:$' "$(meta_file "$name")" >/dev/null; then :; else printf 'links:\n' >> "$(meta_file "$name")"; fi
+    printf '  - %s\n' "$(tilde "$p")" >> "$(meta_file "$name")"
+  done <<EOF
+$(stray_copies "$name")
+EOF
   while IFS= read -r l; do
     [ -n "$l" ] || continue
     n=$((n + 1))
     note=""
-    [ "$(dir_hash "$l")" = "$(dir_hash "$PRIMARY")" ] || note=" It differed from the managed folder: compare with diff -r before deleting it."
+    [ "$(dir_hash "$l")" = "$(dir_hash "$PRIMARY")" ] || note=" It differed from your current version: compare with diff -r before deleting it."
     mkdir -p "$MSL_HOME/archive/copies"
     dest="$MSL_HOME/archive/copies/$name-$(date -u +%Y%m%d%H%M%S)-$n"
     mv "$l" "$dest"
@@ -1112,7 +1262,7 @@ cmd_remove() {
   mkdir -p "$MSL_HOME/archive"
   dest="$MSL_HOME/archive/$name-$(date -u +%Y%m%d%H%M%S)"
   mv "$(skill_dir "$name")" "$dest"
-  printf 'stopped managing %s; its versions and feedback are archived in %s. The skill itself was not touched.\n' "$name" "$(tilde "$dest")"
+  printf 'stopped tracking %s; its versions and feedback are archived in %s. The skill itself was not touched.\n' "$name" "$(tilde "$dest")"
 }
 
 status_notes() { # name state -> extra lines, each naming the command that deals with it
@@ -1120,7 +1270,7 @@ status_notes() { # name state -> extra lines, each naming the command that deals
   case "$state" in
     changed) printf '  %s: live edits, not a version yet (saved). Show: msl diff %s. Then msl keep %s -m "<what changed>" or msl discard %s.\n' "$name" "$name" "$name" "$name" ;;
     upstream) printf '  %s: an installer (update or reinstall) replaced your version in the folder; your version is safe. Take it from here: msl update %s\n' "$name" "$name" ;;
-    missing) printf '  %s: folder is gone. Stop managing it: msl remove %s\n' "$name" "$name" ;;
+    missing) printf '  %s: folder is gone. Stop tracking it: msl remove %s\n' "$name" "$name" ;;
   esac
   [ "$state" != missing ] || return 0
   while IFS= read -r l; do
@@ -1128,13 +1278,18 @@ status_notes() { # name state -> extra lines, each naming the command that deals
   done <<EOF
 $(unlinked_copies "$name")
 EOF
+  while IFS="$TAB" read -r l _; do
+    [ -z "$l" ] || printf '  %s: %s is a separate copy of it (an older or reinstalled one), so your versions don'"'"'t reach it. Link it: msl link %s\n' "$name" "$(tilde "$l")" "$name"
+  done <<EOF
+$(stray_copies "$name")
+EOF
   if [ "$state" != changed ] && lost_edits; then
     printf '  %s: your last live edits (saved %s) are no longer in the folder, probably overwritten by an update or reinstall. Preview: msl diff %s --saved. Bring back: msl restore %s\n' \
       "$name" "$(g log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' refs/stash)" "$name" "$name"
   fi
   if [ -d "$(merge_dir "$name")" ]; then
     printf '  %s: an upstream update is waiting. %s\n' "$name" "$(replay_where "$name")"
-  elif has_upstream && ! g merge-base --is-ancestor upstream mine 2>/dev/null; then
+  elif has_upstream && ! upstream_taken; then
     printf '  %s: upstream %s is recorded but not in your version yet. See it: msl update %s --check. Take it: msl update %s\n' "$name" "$(latest_upstream_rev)" "$name" "$name"
   fi
 }
@@ -1146,10 +1301,8 @@ cmd_status() {
     shift
   done
   [ -z "$one" ] || set -- "$one"
+  [ $# -eq 0 ] || require_managed "$1"
   if [ "$json" = 1 ]; then status_json "$@"; return 0; fi
-  if [ $# -gt 0 ]; then
-    is_managed "$1" || { printf "'%s' is not managed; add it with: msl add %s\n" "$1" "$1"; return 1; }
-  fi
   printf '%-24s %-10s %-8s %-5s %-9s %s\n' SKILL KIND VERSION OPEN STATE "LIVES IN"
   for name in $(managed_names | tr '\n' ' '); do
     [ $# -eq 0 ] || [ "$1" = "$name" ] || continue
@@ -1167,18 +1320,19 @@ cmd_status() {
     notes="$notes$(status_notes "$name" "$state")
 "
   done
-  [ "$rows" -gt 0 ] || printf '(no managed skills yet: "msl add" lists the installed ones)\n'
+  [ "$rows" -gt 0 ] || printf '(no tracked skills yet: "msl add" lists the installed ones)\n'
   notes="$(printf '%s' "$notes" | grep -v '^$' || true)"
   [ -z "$notes" ] || printf '\n%s\n' "$notes"
   if [ $# -eq 0 ]; then
     tracked="$(managed_folders)"
     while IFS="$TAB" read -r name path; do
       if [ -z "$name" ] || own_skill "$name"; then continue; fi
-      [ -n "$(tracked_as "$path" "$tracked")" ] || unmanaged=$((unmanaged + 1))
+      [ -z "$(tracked_as "$path" "$tracked")" ] || continue
+      [ -n "$(copy_of "$name" "$path")" ] || unmanaged=$((unmanaged + 1))   # a copy is named in the notes above
     done <<EOF
 $(all_skills)
 EOF
-    [ "$unmanaged" = 0 ] || printf '\n%s installed skill folder(s) not managed yet: msl add\n' "$unmanaged"
+    [ "$unmanaged" = 0 ] || printf '\n%s installed skill folder(s) not tracked yet: msl add\n' "$unmanaged"
     leftover_notes
   fi
   return 0
@@ -1197,7 +1351,7 @@ status_json() { # [name]
       "$ver" "$edits" "$state" "$(count_open "$name")" "$PRIMARY" "$(meta_links "$name" | tr '\n' '\037')" \
       "$(meta_get "$name" source_url)" "$(meta_get "$name" source_path)" "$(if has_upstream; then base_rev; fi)" \
       "$([ -d "$(merge_dir "$name")" ] && echo 1 || echo 0)"
-  done | tsv_json key skill kind version live_edits:b state open:n path links:l source_url source_path base update_pending:b
+  done | tsv_json skill name kind version live_edits:b state open:n path links:l source_url source_path base update_pending:b
   printf '}\n'
 }
 
@@ -1220,41 +1374,52 @@ feedback_add() {
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
-      -t|--title) title="${2:?}"; shift ;;
-      --severity) severity="${2:?}"; shift ;;
-      --tool) tool="${2:?}"; shift ;;
-      --version) about="${2:?}"; shift ;;
-      --session) session="${2:?}"; shift ;;
-      --problem) problem="${2:?}"; shift ;;
-      --change) change="${2:?}"; shift ;;
+      -t|--title) need "$@"; title="$2"; shift ;;
+      --severity) need "$@"; severity="$2"; shift ;;
+      --tool) need "$@"; tool="$2"; shift ;;
+      --version) need "$@"; about="$2"; shift ;;
+      --session) need "$@"; session="$2"; shift ;;
+      --problem) need "$@"; problem="$2"; shift ;;
+      --change) need "$@"; change="$2"; shift ;;
       --field)
+        need "$@"
         k="${2%%=*}"; val="${2#*=}"
-        case "${2:?}" in *=*) ;; *) die "--field takes key=value" ;; esac
+        case "$2" in *=*) ;; *) die "--field takes key=value" ;; esac
         case "$k" in ''|*[!a-z0-9_]*|[0-9_]*) die "--field key '$k': use lowercase letters, digits and '_', starting with a letter" ;; esac
         case "$k" in
-          id|skill|title|version|at|tool|session|severity|status|fixed_in|base|problem|change|reported)
+          id|skill|title|version|at|tool|session|severity|status|fixed_in|base|problem|change|reported|body|sections)
             die "--field can't set '$k': msl sets that field itself" ;;
         esac
-        extra="$extra$k: $(printf '%s' "$val" | tr '\n\r' '  ')$NL"; shift ;;
+        # Given twice, the last one counts.
+        extra="$(printf '%s' "$extra" | awk -v k="$k" 'index($0, k ": ") != 1')"
+        extra="${extra:+$extra$NL}$k: $(printf '%s' "$val" | tr '\t\n\r' '   ')$NL"; shift ;;
       *) die "feedback add: unknown option $1" ;;
     esac
     shift
   done
-  # Logging is the way in: a skill that isn't tracked yet is added first (never modified).
-  if ! is_managed "$name"; then
-    tracked="$(cmd_add "$name" | sed -n 1p)" || exit 1
-  fi
-  use_skill "$name"
-  title="$(printf '%s' "$title" | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+  title="$(oneline "$title")"
   [ -n "$title" ] || die "feedback add needs a one-line title: -t \"<what went wrong>\""
   case "$severity" in P0|P1|P2|P3|nit) ;; *) die "severity must be P0, P1, P2, P3, or nit" ;; esac
   if [ -z "$tool" ]; then
     if [ -n "${CLAUDECODE:-}${CLAUDE_CODE_SESSION_ID:-}" ]; then tool="claude-code"; else tool="unknown"; fi
   fi
-  [ -z "$problem" ] || require_problem "$name" "$problem"
-  [ -z "$change" ] || require_change "$name" "$change"
   body="$(cat)"
   [ -n "$(printf '%s' "$body" | tr -d '[:space:]')" ] || die "feedback body is empty (pass it on stdin)"
+  # Logging is the way in: a skill that isn't tracked yet is added first (never
+  # modified). Only once the entry itself is known to be good, so a mistyped command
+  # leaves nothing behind.
+  if ! is_managed "$name"; then
+    k="$(key_for "$name")"
+    if [ -n "$k" ]; then
+      name="$k"
+    else
+      tracked="$(cmd_add "$name")" || exit 1
+      name="$(printf '%s\n' "$tracked" | sed -n 1p | awk '{ print $2 }')"
+    fi
+  fi
+  use_skill "$name"
+  [ -z "$problem" ] || require_problem "$name" "$problem"
+  [ -z "$change" ] || require_change "$name" "$change"
 
   if [ -n "$about" ]; then
     require_version "$about" "$name"
@@ -1300,7 +1465,7 @@ feedback_add() {
     printf -- '---\n%s\n' "$body"
   } > "$file"
   printf '%s logged for %s (%s)\n' "$id" "$name" "$ver"
-  [ -z "$tracked" ] || printf 'now tracking %s: %s\n' "$name" "${tracked#added }"
+  [ -z "$tracked" ] || printf 'now tracking %s\n' "${tracked#added }"
   if [ -n "$session" ]; then
     printf 'conversation saved: %s\n' "$session"
   else
@@ -1352,7 +1517,7 @@ feedback_mark() {
   fi
   shift 2
   while [ $# -gt 0 ]; do
-    case "$1" in --fixed-in) v="${2:?}"; shift ;; *) die "mark: unknown option $1" ;; esac
+    case "$1" in --fixed-in) need "$@"; v="$2"; shift ;; *) die "mark: unknown option $1" ;; esac
     shift
   done
   case "$status" in open|applied|declined) ;; *) die "status must be open, applied, or declined" ;; esac
@@ -1381,13 +1546,14 @@ cmd_diff() {
   case "${1:-}" in
     --upstream)
       has_upstream || die "$name has no upstream"
-      printf '# upstream %s -> your version %s\n' "$(latest_upstream_rev)" "$(current_version)"
+      printf '# upstream %s -> your version %s\n' "$(base_rev)" "$(current_version)"
+      upstream_taken || printf '# note: a newer upstream (%s) is recorded and not in your version yet: msl update %s\n' "$(latest_upstream_rev)" "$name"
       # Where the change would go, so it can be sent upstream as an issue or PR.
       a="$(meta_get "$name" source_path)"
       printf '# source: %s, folder %s (apply there with: git apply%s)\n' \
         "$(meta_get "$name" source_url)" "${a:-.}" "${a:+ --directory=$a}"
       # --binary: a changed image or other asset is carried in full, so the patch applies.
-      g diff --binary upstream mine ;;
+      g diff --binary "$(base_commit)" mine ;;
     --saved)
       g rev-parse -q --verify refs/stash >/dev/null || die "no saved edits for $name"
       printf '# your version %s -> the last saved live edits (what msl restore brings back)\n' "$(current_version)"
@@ -1428,13 +1594,14 @@ cmd_keep() { # name -m summary [--why reason] [--fixes ids]
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
-      -m) msg="${2:?}"; shift ;;
-      --why) why="${2:?}"; shift ;;
-      --fixes) fixes="${2:?}"; shift ;;
+      -m) need "$@"; msg="$2"; shift ;;
+      --why) need "$@"; why="$2"; shift ;;
+      --fixes) need "$@"; fixes="$2"; shift ;;
       *) die "keep: unknown option $1" ;;
     esac
     shift
   done
+  msg="$(oneline "$msg")"
   [ -n "$msg" ] || die "keep needs -m <summary>"
   use_skill "$name"
   state="$(skill_state "$name")"
@@ -1481,9 +1648,12 @@ cmd_restore() {
 }
 
 cmd_history() {
-  local name="${1:-}" dirty="" logs json=0
+  local name="" dirty="" logs json=0
+  while [ $# -gt 0 ]; do
+    case "$1" in --json) json=1 ;; -*) die "history: unknown option $1" ;; *) name="$1" ;; esac
+    shift
+  done
   [ -n "$name" ] || die "usage: msl history <name> [--json]"
-  [ "${2:-}" != --json ] || json=1
   use_skill "$name"
   [ ! -d "$PRIMARY" ] || ! is_dirty || dirty=" (+ live edits)"
   if [ "$json" = 0 ]; then
@@ -1527,7 +1697,7 @@ cmd_history() {
       }
     }' | if [ "$json" = 1 ]; then
       json_head; printf '"skill":"%s","versions":' "$name"
-      tsv_json version date change live:b feedback:n fixes:l upstream
+      tsv_json version date change live:b feedback:n fixes:l took_upstream
       printf '}\n'
     else cat; fi
   [ "$json" = 1 ] || printf '\n* = live%s. FB = feedback logged against that version.\n' "$dirty"
@@ -1573,7 +1743,7 @@ cmd_revert() { # name vN|cN
       require_version "$target" "$name"
       g merge-base --is-ancestor "$target" mine || die "$target is not in the history of the current version"
       [ "$(g rev-list --parents -n 1 "$target" | wc -w | tr -d ' ')" -le 2 ] \
-        || die "$target took an upstream version; roll back to the version before it instead (msl rollback)"
+        || die "$target took an upstream update, and versions were made on top of it since. Undo those first, or go back to the version before it: msl rollback $name <vN>"
       [ "$target" != v1 ] || die "v1 is where the history starts; nothing to revert"
       cid="$(change_of_version "$name" "$target")"
       if [ -n "$cid" ] && [ "$(field "$(change_file "$name" "$cid")" status)" = undone ]; then
@@ -1590,6 +1760,9 @@ cmd_revert() { # name vN|cN
   if ! g revert --no-commit "$commit" >/dev/null 2>&1; then
     g revert --abort >/dev/null 2>&1 || g read-tree -u --reset mine
     die "undoing only $label conflicts with later versions; roll back to a version instead (msl rollback), or refine"
+  fi
+  if [ "$(g write-tree)" = "$(mine_tree)" ]; then
+    die "nothing of $label is left in the current version of $name; there is nothing to undo"
   fi
   ids="$(fixed_in "$name" "$target" | tr '\n' ' ')"
   v="$(commit_version "$name" "reverted $target")" || { checkout_mine; version_failed "$name"; }
@@ -1615,9 +1788,12 @@ cmd_undo() { # name [vN]
   [ -n "$name" ] || die "usage: msl undo <name> [vN|cN]"
   use_skill "$name"
   [ $# -le 2 ] || die "usage: msl undo <name> [vN|cN]"
-  if [ -n "$target" ]; then cmd_revert "$name" "$target"; return 0; fi
   cur="$(current_version)"
-  [ "$cur" != v1 ] || die "$name is at v1, where its history starts; there is nothing to undo"
+  if [ -n "$target" ] && [ "$target" != "$cur" ]; then cmd_revert "$name" "$target"; return 0; fi
+  if [ "$cur" = v1 ]; then
+    [ "$(skill_state "$name")" != changed ] || die "$name is at v1, where its history starts. To drop the edits you haven't kept: msl discard $name"
+    die "$name is at v1, where its history starts; there is nothing to undo"
+  fi
   if [ "$(g rev-list --parents -n 1 mine | wc -w | tr -d ' ')" -gt 2 ]; then
     prev="$(version_at 'mine^1')"
     [ -n "$prev" ] || die "can't find the version before $cur (msl history $name)"
@@ -1630,7 +1806,7 @@ cmd_undo() { # name [vN]
 
 # Go back to a version: its content becomes the next version.
 cmd_rollback() { # name vN [--yes]
-  local name="${1:-}" target="${2:-}" yes=0 v merges ids
+  local name="${1:-}" target="${2:-}" yes=0 v ids base=""
   if [ -z "$name" ] || [ -z "$target" ]; then die "usage: msl rollback <name> <vN> [--yes]"; fi
   shift 2
   while [ $# -gt 0 ]; do
@@ -1641,16 +1817,16 @@ cmd_rollback() { # name vN [--yes]
   require_version "$target" "$name"
   g merge-base --is-ancestor "$target" mine || die "$target is not in the history of the current version"
   require_clean_for "$name"
-  merges="$(g rev-list --merges "$target..mine" | wc -l | tr -d ' ')"
-  if [ "$merges" != 0 ] && [ "$yes" = 0 ]; then
-    printf 'Going back to %s also brings back an older upstream text: %s upstream update(s) were taken after it.\n' "$target" "$merges"
-    printf 'To undo just one of your changes instead: msl revert %s <vN>. To go ahead: add --yes.\n' "$name"
+  if has_upstream; then base="$(base_commit "$target")"; fi
+  if [ -n "$base" ] && [ "$base" != "$(base_commit)" ] && [ "$yes" = 0 ]; then
+    printf 'Going back to %s also goes back to the upstream it was built on: an update was taken after it. (msl update %s takes the newer upstream again whenever you want.)\n' "$target" "$name"
+    printf 'To undo just one of your changes instead: msl undo %s <cN>. To go ahead: add --yes.\n' "$name"
     return 2
   fi
   # shellcheck disable=SC2046
   ids="$(fixed_in "$name" $(g log --first-parent --format=%H "$target..mine" | while IFS= read -r c; do version_at "$c"; done) | tr '\n' ' ')"
   g read-tree -u --reset "$target"
-  v="$(commit_version "$name" "rolled back to $target")" || { checkout_mine; version_failed "$name"; }
+  v="$(commit_version "$name" "rolled back to $target" "$base")" || { checkout_mine; version_failed "$name"; }
   # shellcheck disable=SC2086
   reopen $ids
   settle_changes "$name" "${target#v}" "$v"
@@ -1669,7 +1845,7 @@ cmd_update() {
 # "Update my skills": every tracked skill that has a source, in one go. The skills CLI
 # runs once for all of them; each skill then goes through the same steps as update_one.
 update_all() {
-  local fetch=1 check="" n names="" rc=0
+  local fetch=1 check="" n names="" rc=0 any="" installed="" st
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) ;;
@@ -1683,22 +1859,36 @@ update_all() {
   for n in $(managed_names | tr '\n' ' '); do
     use_skill "$n"
     has_upstream || continue
-    names="$names $n"
-    # Edits not kept yet are saved before an installer can overwrite them.
-    [ ! -d "$PRIMARY" ] || save_if_changed "$n"
+    any=1
+    case "$(skill_state "$n")" in
+      changed)
+        # Never fetch over edits that aren't kept: the installer would overwrite them.
+        autosave
+        printf '%s: skipped, it has live edits (saved). Keep or discard them, then: msl update %s\n' "$n" "$n"
+        rc=1 ;;
+      missing) printf '%s: skipped, its folder is gone (%s)\n' "$n" "$(tilde "$PRIMARY")"; rc=1 ;;
+      clean) names="$names $n"; [ "$(meta_get "$n" kind)" != skills-cli ] || installed="$installed $(skill_name "$n")" ;;
+      *) names="$names $n" ;;
+    esac
   done
-  [ -n "$names" ] || { printf 'No tracked skill has a source to update from.\n'; return 0; }
-  if [ "$fetch" = 1 ]; then
+  [ -n "$any" ] || { printf 'No tracked skill has a source to update from.\n'; return 0; }
+  if [ "$fetch" = 1 ] && [ -n "$installed" ]; then
     command -v npx >/dev/null 2>&1 || die "npx not found; install Node.js, or update with the skills CLI yourself and rerun with --no-fetch"
     printf 'fetching the latest versions with the skills CLI...\n'
-    DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 npx -y skills update -g -y >/dev/null 2>&1 \
+    # shellcheck disable=SC2086
+    DO_NOT_TRACK=1 DISABLE_TELEMETRY=1 npx -y skills update $installed -g -y >/dev/null 2>&1 \
       || warn "skills CLI update reported a problem; continuing with what is on disk"
   fi
   for n in $names; do
-    # A subshell per skill: one that can't be updated (live edits, a pending review)
-    # says why and the rest still go through.
+    # A subshell per skill: one that can't be updated (a waiting review, say) says why
+    # and the rest still go through. Errors inside must still stop that skill, which a
+    # subshell on the left of || would not do.
+    set +e
     # shellcheck disable=SC2086
-    ( update_one "$n" --no-fetch $check ) || rc=1
+    ( set -e; update_one "$n" --no-fetch $check )
+    st=$?
+    set -e
+    [ "$st" = 0 ] || rc=1
   done
   return "$rc"
 }
@@ -1717,8 +1907,8 @@ update_one() {
       --apply) mode="apply" ;;
       --abort) mode="abort" ;;
       --take-upstream) mode="take" ;;
-      -m) msg="${2:?}"; shift ;;
-      --fixes) fixes="${2:?}"; shift ;;
+      -m) need "$@"; msg="$2"; shift ;;
+      --fixes) need "$@"; fixes="$2"; shift ;;
       *) die "update: unknown option $1" ;;
     esac
     shift
@@ -1759,7 +1949,7 @@ update_one() {
     checkout_mine
   fi
 
-  if g merge-base --is-ancestor upstream mine; then
+  if upstream_taken; then
     printf '%s is up to date (%s, upstream %s)\n' "$name" "$(current_version)" "$(latest_upstream_rev)"
     return 0
   fi
@@ -1771,7 +1961,7 @@ update_one() {
     printf 'To take it: msl update %s' "$name"
     if has_refinements; then printf ' (your changes are replayed on it, one by one)\n'; else printf ' (you have no changes of your own, so it applies directly)\n'; fi
     printf '\n# what upstream changed (last upstream in your version -> upstream %s)\n' "$rev"
-    g diff "$(g merge-base mine upstream)" upstream
+    g diff "$(base_commit)" upstream
     return 0
   fi
   if [ "$mode" = take ]; then
@@ -1843,7 +2033,7 @@ replay_where() { # name
 replay_start() { # name review
   local name="$1" wt base todo id c ok=1 tip rest="" folded=""
   wt="$(merge_dir "$name")"
-  base="$(g merge-base mine upstream)"
+  base="$(base_commit)"
   todo="$(active_changes "$name" | tr '\n' ' ' | sed 's/ *$//')"
   rm -f "$(replay_file "$name")"
   g worktree add -q --detach "$wt" "$base" >/dev/null 2>&1 || die "could not prepare the update of $name in $(tilde "$wt")"
@@ -1968,7 +2158,7 @@ update_apply() { # name msg fixes
   v="$(next_version)"
   # Edits made in the worktree during review are part of the result: one more change.
   extra="$(wt_commit "$wt" "adjusted during review")" || version_failed "$name"
-  c="$(g commit-tree "$(git -C "$wt" rev-parse 'HEAD^{tree}')" -p mine -p upstream -m "$v: took upstream $rev${msg:+; $msg}" -m "Upstream-Rev: $rev")" || version_failed "$name"
+  c="$(g commit-tree "$(git -C "$wt" rev-parse 'HEAD^{tree}')" -p mine -p upstream -m "$v: took upstream $rev${msg:+; $msg}" -m "Upstream-Rev: $rev${NL}Base: $(g rev-parse upstream)")" || version_failed "$name"
   g update-ref refs/heads/mine "$c" || version_failed "$name"
   tag_version "$name" "$v" >/dev/null || version_failed "$name"
   # Bring the records in line with what happened to each change.
@@ -2062,15 +2252,15 @@ problem_add() {
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
-      -t|--title) title="${2:?}"; shift ;;
-      --want) want="${2:?}"; shift ;;
-      --entries) entries="${2:?}"; shift ;;
+      -t|--title) need "$@"; title="$2"; shift ;;
+      --want) need "$@"; want="$2"; shift ;;
+      --entries) need "$@"; entries="$2"; shift ;;
       *) die "problem add: unknown option $1" ;;
     esac
     shift
   done
   use_skill "$name"
-  title="$(printf '%s' "$title" | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+  title="$(oneline "$title")"
   [ -n "$title" ] || die "problem add needs a one-line title: -t \"<the complaint, in a few words>\""
   check_ids "$entries" "$name"
   id="$(next_record_id "$name" problems p)"
@@ -2207,7 +2397,7 @@ msl $MSL_VERSION: meta-skill-loop bookkeeping (data in $(tilde "$MSL_HOME"))
 
   msl add [name|path]                start tracking a skill (not modified); no name: list installed skills
   msl link <name>                    make other tool folders' copies links to the skill's one folder
-  msl remove <name>                  stop managing it (data archived; skill untouched)
+  msl remove <name>                  stop tracking it (data archived; skill untouched)
 
   msl feedback list <name> [--all]
   msl feedback mark <fb-id> open|applied|declined [--fixed-in vN]

@@ -62,7 +62,7 @@ check "launcher runs the installed skill, not the clone" fails grep -qF "$REPO" 
 check "workspace has a format version" grep -q '^format: 1$' "$HOME/.meta-skill-loop/workspace.yaml"
 check "workspace has a 6-character id" grep -Eq '^id: [a-z0-9]{6}$' "$HOME/.meta-skill-loop/workspace.yaml"
 check "first use manages nothing by itself" test -z "$(ls "$HOME/.meta-skill-loop/skills")"
-has "meta-skill-loop's own skills are not nagged as unmanaged" "$(msl status)" "1 installed skill folder(s) not managed yet"
+has "meta-skill-loop's own skills are not nagged as unmanaged" "$(msl status)" "1 installed skill folder(s) not tracked yet"
 lacks "no leftover note on a clean install" "$(msl status)" "left over"
 skill "$HOME/.agents/skills/meta-skill-feedback" meta-skill-feedback "Log feedback (0.2)."
 skill "$HOME/.agents/skills/meta-skill-refine" meta-skill-refine "Refine (0.2)."
@@ -70,13 +70,13 @@ out="$(msl status)"
 has "a user-level leftover from 0.2 gets the -g command to remove it" "$out" "Remove it: npx skills@latest remove meta-skill-feedback -g"
 has "each leftover gets its own note" "$out" "Remove it: npx skills@latest remove meta-skill-refine -g"
 has "the note also covers the old rules line" "$out" "the line mentioning meta-skill-feedback from your agent rules"
-has "they aren't counted as unmanaged" "$out" "1 installed skill folder(s) not managed yet"
+has "they aren't counted as unmanaged" "$out" "1 installed skill folder(s) not tracked yet"
 out="$(msl add)"
 lacks "add doesn't list meta-skill-feedback" "$out" "new      meta-skill-feedback"
 lacks "add doesn't list meta-skill-refine" "$out" "new      meta-skill-refine"
 lacks "add doesn't list meta-skill-loop itself" "$out" "new      meta-skill-loop"
 has "add shows the leftover note too" "$out" "left over from meta-skill-loop 0.2"
-has "one folder is counted in the singular" "$out" "1 skill folder found, 1 not managed yet"
+has "one folder is counted in the singular" "$out" "1 skill folder found, 1 not tracked yet"
 rm -rf "$HOME/.agents/skills/meta-skill-feedback" "$HOME/.agents/skills/meta-skill-refine"
 mkdir -p "$HOME/proj02" && git -C "$HOME/proj02" init -q
 skill "$HOME/proj02/.cursor/skills/meta-skill-refine" meta-skill-refine "Refine (0.2)."
@@ -230,7 +230,8 @@ echo "logging starts tracking"
 skill "$HOME/.cursor/skills/fresh" fresh "Never tracked before."
 out="$(echo x | msl feedback add fresh -t "first complaint")"
 has "feedback on an installed, untracked skill is logged" "$out" "logged for fresh (v1)"
-has "and says the skill is now tracked" "$out" "now tracking fresh: fresh (local) as v1"
+has "and says the skill is now tracked" "$out" "now tracking fresh (local) as v1"
+has "and where it lives" "$out" "  ~/.cursor/skills/fresh"
 has "the skill it started tracking is clean at v1" "$(state_of fresh)" "clean"
 check "tracking never modifies the skill" grep -q '^Never tracked before.$' "$HOME/.cursor/skills/fresh/SKILL.md"
 msl remove fresh >/dev/null && rm -rf "$HOME/.cursor/skills/fresh"
@@ -290,7 +291,7 @@ has "and covers every skill" "$out" '"skill":"grill-me"'
 has "feedback list with no name lists every skill's open entries" "$(msl feedback list)" "skill: jsn"
 out="$(msl status --json)"
 check "status --json is valid JSON" json_ok <<<"$out"
-has "status --json has the state" "$out" '"key":"jsn","skill":"jsn","kind":"local","version":"v1","live_edits":false,"state":"clean","open":1'
+has "status --json has the state" "$out" '"skill":"jsn","name":"jsn","kind":"local","version":"v1","live_edits":false,"state":"clean","open":1'
 check "status --json for one skill is valid JSON" json_ok <<<"$(msl status jsn --json)"
 echo "More." >> "$HOME/.cursor/skills/jsn/SKILL.md"; msl keep jsn -m 'second "version"' --fixes "$jid" >/dev/null
 out="$(msl history jsn --json)"
@@ -410,7 +411,7 @@ has "adding it by path without a name says how" "$(msl add "$HOME/team/.cursor/s
 has "--as tracks a second skill with the same name" "$(msl add "$HOME/team/.cursor/skills/pr-review" --as team-pr-review)" "added team-pr-review (local) as v1"
 check "its record keeps the name it is installed under" grep -q '^skill: pr-review$' "$HOME/.meta-skill-loop/skills/team-pr-review/skill.yaml"
 has "both are tracked, each from its own folder" "$(msl status team-pr-review)" "/team/.cursor/skills/pr-review"
-has "add lists it under the name it is tracked as" "$(cd "$HOME/team" && msl add)" "managed  pr-review (as team-pr-review)"
+has "add lists it under the name it is tracked as" "$(cd "$HOME/team" && msl add)" "tracked  pr-review (as team-pr-review)"
 echo x | msl feedback add team-pr-review -t "team one" >/dev/null
 has "feedback goes to the one named" "$(msl feedback list team-pr-review)" "skill: team-pr-review"
 lacks "and not to the other" "$(msl feedback list pr-review)" "team one"
@@ -855,6 +856,99 @@ Line two, upstream again."
 lock pending 444444444444
 msl update pending --no-fetch >/dev/null
 has "--take-upstream works with a merge waiting" "$(msl update pending --take-upstream --no-fetch)" "as published"
+
+echo "review round 3"
+# A folder is tracked once, whatever name it is asked for by.
+skill "$HOME/.cursor/skills/once" once "One folder."
+msl add "$HOME/.cursor/skills/once" --as uno >/dev/null
+out="$(echo x | msl feedback add once -t "by its installed name")"
+has "feedback by the installed name goes to the skill tracked from that folder" "$out" "logged for uno"
+lacks "and tracks nothing new" "$out" "now tracking"
+check "the folder is not tracked a second time" test ! -d "$HOME/.meta-skill-loop/skills/once"
+has "adding the folder again says what it is tracked as" "$(msl add "$HOME/.cursor/skills/once" 2>&1 || true)" "is already tracked, as 'uno'"
+has "another command by the installed name names the key" "$(msl status once 2>&1 || true)" "tracked here as 'uno'"
+has "feedback by path finds it too" "$(echo x | msl feedback add "$HOME/.cursor/skills/once" -t "by path")" "logged for uno"
+# A command that fails its own checks leaves nothing behind.
+skill "$HOME/.cursor/skills/untouched" untouched "Not yet."
+check "feedback without a title fails" fails_on x msl feedback add untouched
+check "and did not start tracking the skill" test ! -d "$HOME/.meta-skill-loop/skills/untouched"
+has "an option without its value says so" "$(echo x | msl feedback add untouched -t t --field 2>&1 || true)" "--field needs a value"
+out="$(echo x | msl feedback add "$HOME/.cursor/skills/untouched" -t "by path, untracked")"
+has "feedback by path starts tracking" "$out" "now tracking untouched (local) as v1"
+# Fields: the last one counts; msl's own names are refused.
+uf="$(echo x | msl feedback add untouched -t dup --field run=1 --field run=2 | awk 'NR == 1 { print $1 }')"
+has "a field given twice keeps the last value" "$(grep -c '^run: ' "$HOME/.meta-skill-loop/skills/untouched/feedback/$uf.md") $(grep '^run: ' "$HOME/.meta-skill-loop/skills/untouched/feedback/$uf.md")" "1 run: 2"
+check "body is not a field name" fails_on x msl feedback add untouched -t t --field body=x
+# JSON: text ending in a backslash-n, a heading used twice, a heading in another script.
+printf '## Seen\nit printed a literal \\n\n\n## Seen\nagain\n\n## Qué pasó\nnada\n' | msl feedback add untouched -t "edge text" >/dev/null
+out="$(msl feedback list untouched --json)"
+check "feedback JSON stays valid with a trailing backslash-n" json_ok <<<"$out"
+has "the same heading twice is one section" "$out" '"seen":"it printed a literal \\n\n\nagain"'
+has "a heading in another language keeps its letters" "$out" '"qué_pasó":"nada"'
+# Tabs in a summary don't shift the columns other tools read.
+echo "T." >> "$HOME/.cursor/skills/untouched/SKILL.md"; msl keep untouched -m "tab	in the summary" >/dev/null
+has "a tab in a summary is a space in history --json" "$(msl history --json untouched)" '"change":"tab in the summary","live":true'
+check "status --json of an unknown skill fails" fails msl status nope --json
+# Hooks run after the workspace is released, v1 included.
+mkdir -p "$HOME/.meta-skill-loop/hooks"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n[ -d "$HOME/.meta-skill-loop/lock" ] && echo "held $*" >> "$HOME/hook2.log" || echo "free $*" >> "$HOME/hook2.log"\n' > "$HOME/.meta-skill-loop/hooks/version"
+chmod +x "$HOME/.meta-skill-loop/hooks/version"
+skill "$HOME/.cursor/skills/hooked" hooked "Hook me."
+msl add hooked >/dev/null
+has "adding a skill raises a version event for v1, outside the lock" "$(cat "$HOME/hook2.log")" "free version hooked v1"
+rm -f "$HOME/.meta-skill-loop/hooks/version" "$HOME/.meta-skill-loop/hooks/feedback"
+# A lock nobody owns (its holder was killed before writing its pid) is cleared.
+mkdir "$HOME/.meta-skill-loop/lock"
+has "an ownerless lock is cleared after a few seconds" "$(msl status hooked)" "hooked"
+# Undo: nothing left to undo is said, not versioned.
+has "v1 with live edits points at discard" "$(echo more >> "$HOME/.cursor/skills/hooked/SKILL.md"; msl undo hooked 2>&1 || true)" "msl discard hooked"
+msl keep hooked -m "more" >/dev/null
+rm -rf "$HOME/.meta-skill-loop/skills/hooked/changes"   # versions from before changes were recorded
+msl undo hooked v2 >/dev/null
+has "a version already undone is not undone twice" "$(msl undo hooked v2 2>&1 || true)" "nothing of v2 is left"
+has "and no empty version is made" "$(version_of hooked)" "v3"
+# A copy of a tracked skill that turns up later is a copy, not a new skill.
+skill "$HOME/.agents/skills/twin" twin "Twin one."
+msl add twin >/dev/null
+echo "Twin two." >> "$HOME/.agents/skills/twin/SKILL.md"; msl keep twin -m "two" >/dev/null
+before="$(msl status | grep 'not tracked yet' || true)"
+skill "$HOME/.claude/skills/twin" twin "Twin one."
+out="$(msl status)"
+has "a later copy is named, with the way to link it" "$out" ".claude/skills/twin is a separate copy of it"
+has "and is not counted as a skill to track" "$(printf '%s\n' "$out" | grep 'not tracked yet' || true)|" "$before|"
+has "add lists it as a copy" "$(msl add)" "copy     twin (of twin: msl link twin)"
+has "link makes it a link" "$(msl link twin)" "linked ~/.claude/skills/twin -> ~/.agents/skills/twin"
+has "which then loads your version" "$(cat "$HOME/.claude/skills/twin/SKILL.md")" "Twin two."
+lacks "status is quiet afterwards" "$(msl status twin)" "separate copy"
+# The skills CLI lock describes one folder: a second skill of that name is your own.
+skill "$HOME/.agents/skills/shared" shared "From the CLI."
+lock shared s1s1s1s1s1s1
+msl add shared >/dev/null
+skill "$HOME/.claude/skills/shared" shared "My own, same name."
+has "a same-named skill elsewhere does not inherit the lock entry" "$(msl add "$HOME/.claude/skills/shared" --as my-shared)" "added my-shared (local)"
+# Undoing an update goes back to the upstream it was built on, and says so everywhere.
+echo "Mine." >> "$HOME/.agents/skills/shared/SKILL.md"; msl keep shared -m "mine" --why "needed" >/dev/null
+printf -- '---\nname: shared\ndescription: test skill shared, v2\n---\n\n# shared\nFrom the CLI.\n' > "$HOME/.agents/skills/shared/SKILL.md"
+lock shared s2s2s2s2s2s2
+msl update shared --no-fetch >/dev/null
+has "status --json names the base after an update" "$(msl status shared --json)" '"base":"s2s2s2s2s2s2"'
+has "undoing the update by its version works like plain undo" "$(msl undo shared v3)" "now has the content of v2"
+has "the base is the older upstream again" "$(msl status shared --json)" '"base":"s1s1s1s1s1s1"'
+has "status says the newer upstream is not taken" "$(msl status shared)" "upstream s2s2s2s2s2s2 is recorded but not in your version yet"
+has "a patch for upstream says it is behind" "$(msl diff shared --upstream)" "a newer upstream (s2s2s2s2s2s2) is recorded"
+out="$(msl update shared --no-fetch)"
+has "and update takes it again, with your change" "$out" "v5: shared now runs upstream s2s2s2s2s2s2 with your changes (kept c1)"
+out="$(cat "$HOME/.agents/skills/shared/SKILL.md")"
+if grep -qF -- "test skill shared, v2" <<<"$out" && grep -qF -- "Mine." <<<"$out"; then ok "with both texts"; else bad "with both texts" "$out"; fi
+has "rollback across an update asks first" "$(msl rollback shared v2 || true)" "also goes back to the upstream it was built on"
+# Updating everything never fetches over edits that aren't kept.
+echo "Not kept yet." >> "$HOME/.agents/skills/shared/SKILL.md"
+out="$(msl update --no-fetch 2>&1)" && rc=0 || rc=$?
+has "update-all skips a skill with live edits and says why" "$out" "shared: skipped, it has live edits (saved)"
+has "and reports it in its exit status" "$rc" "1"
+has "the edits are still there" "$(cat "$HOME/.agents/skills/shared/SKILL.md")" "Not kept yet."
+msl discard shared >/dev/null
 
 echo "remove"
 skill "$HOME/.agents/skills/tmp-skill" tmp-skill
