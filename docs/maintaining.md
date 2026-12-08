@@ -23,6 +23,8 @@ Users install from `main` with the README's command (`npx skills@latest add Soul
 - Claude Code has been verified.
 - Cursor and Codex use the same checks but are marked experimental until they've been run with keys.
 
+`tests/agent/sentences.sh [label]` (Claude Code only) is a measurement, not a test: 18 plain sentences, each said in a new conversation on the same starting state, with one row each saying whether the skill was loaded, whether a skill's text changed, what the record gained, and how long and how full of ids the answer was. Run it twice before and twice after changing the description or the skill texts, and compare. The numbers to watch are its last line: how many sentences reached the skill, and how many edited a skill without recording a change (should be none).
+
 To run it from GitHub:
 1. Settings → Environments → **New environment** `agent-tests`. Optionally add yourself under **Required reviewers**, so every run waits for your approval.
 2. In that environment, add the secrets you have: `ANTHROPIC_API_KEY`, `CURSOR_API_KEY`, `OPENAI_API_KEY`.
