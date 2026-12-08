@@ -5,6 +5,7 @@ Turn what has been logged about a skill into a small, approved change, recorded 
 ## Steps
 
 1. **Get the whole picture in one call.** Run `msl refine <name>`. It prints the skill's state, the problems already named, the open feedback, the changes made so far with how each went, and what to do next.
+   - If the skill isn't tracked yet, `msl add <name>` first. If nothing is logged and the user just made a complaint, that complaint is the brief: propose from it (step 3), and put it in `--why` when you keep the change. Don't log it unless they ask.
    - If it starts with "Deal with this first" (live edits, a waiting update), do that first.
    - If it says the skill comes with a plugin, don't edit it: its folder is replaced with every plugin version. Offer what msl prints instead: report the problem to the author, or refine a copy of the user's own.
    - An entry's `session` is a copy of the conversation it came from. Read it only when the entry itself isn't enough.

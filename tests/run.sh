@@ -1610,7 +1610,26 @@ has "update says where such a skill changes" "$(msl update linked-one 2>&1 || tr
 : > "$HOME/.meta-skill-loop/skills/linked-one/git/index.lock"
 skill "$own/linked-one" linked-one "Rule C."
 check "a git lock left by a killed command does not block the next one" msl keep linked-one -m "rule c" --why "wanted"
+# Putting the committed text back (a checkout, a stash) is an edit undone, not a new commit.
+git -C "$own" checkout -q -- .
+has "text put back by git is live edits, not a version" "$(state_of linked-one)" "changed"
+has "the version stays" "$(version_of linked-one)" "v3"
+msl discard linked-one >/dev/null
 gc -C "$own" commit -qam "rule C"
+# Committed first, kept after: the change is still recorded with its reason.
+skill "$own/linked-one" linked-one "Rule C, shorter."
+gc -C "$own" commit -qam "shorter"
+out="$(msl keep linked-one -m "shorter rule" --why "it ran long" 2>&1)"
+has "an edit committed before msl keep is still kept as a change" "$out" "c2"
+lacks "and not taken for the repository moving on" "$out" "is what its repository has now"
+# Another branch brings an earlier version back: the changes made since no longer hold.
+git -C "$own" checkout -q -b older HEAD~2
+out="$(msl status linked-one 2>&1)"
+has "another branch is a new version" "$out" "is what its repository has now"
+check "a change that branch lacks is not counted as in the skill" grep -q '^status: undone$' "$HOME/.meta-skill-loop/skills/linked-one/changes/c2.md"
+git -C "$own" checkout -q -
+msl status linked-one >/dev/null 2>&1
+check "back on the branch that has it, it holds again" grep -q '^status: local$' "$HOME/.meta-skill-loop/skills/linked-one/changes/c2.md"
 mkdir "$HOME/.meta-skill-loop/lock"; : > "$HOME/.meta-skill-loop/lock/pid"
 has "a workspace lock with an empty owner file is taken over" "$(msl status linked-one)" "linked-one"
 # The repository moves: nothing is lost, and the record can follow.
@@ -1621,9 +1640,19 @@ has "a folder that is gone says what to do" "$out" "If it moved or was renamed: 
 out="$(msl history linked-one 2>&1; msl share linked-one 2>&1; msl diff linked-one 2>&1 || true)"
 lacks "git's own errors stay out of it" "$out" "fatal:"
 has "its history still reads" "$out" "rule c"
+# A project's own skill of the same name is another skill: not followed, not attached.
+pj="$HOME/proj-same"; skill "$pj/.claude/skills/linked-one" linked-one "A team's own rule."
+git -C "$pj" init -q; gc -C "$pj" add -A; gc -C "$pj" commit -qm "team skills"
+out="$(cd "$pj" && msl status linked-one 2>&1)"
+lacks "a different skill of that name is not followed" "$out" "The record follows it"
+has "the record stays without a folder" "$out" "missing"
+out="$(msl add "$pj/.claude/skills/linked-one" 2>&1 || true)"
+has "nor attached by adding its folder" "$out" "If it is another skill, give it its own name"
+has "the team's skill is untouched" "$(cat "$pj/.claude/skills/linked-one/SKILL.md")" "A team's own rule."
+vl="$(msl history linked-one --json | sed 's/.*"version":"\(v[0-9]*\)","date":"[^"]*","change":"[^"]*","live":true.*/\1/')"
 out="$(msl add "$HOME/code/own-moved/linked-one")"
 has "adding its new folder moves the record there" "$out" "linked-one now follows ~/code/own-moved/linked-one"
-has "with its versions" "$(version_of linked-one)" "v3"
+has "with its versions" "$(version_of linked-one)" "$vl"
 mv "$HOME/code/own-moved" "$HOME/code/own-again"
 ln -s "$HOME/code/own-again/linked-one" "$HOME/.claude/skills/linked-one"
 out="$(msl status linked-one 2>&1)"
@@ -1651,6 +1680,13 @@ msl auto one-try try >/dev/null
 out="$(echo x | msl feedback add one-try -t "Still too many emoji")"
 has "at try, a complaint just logged calls for a trial" "$out" "small fixes are to be tried here"
 has "and says how to keep it on trial" "$out" "--trial"
+skill "$HOME/.claude/skills/two-try" two-try "Use plenty of emoji."
+msl add two-try >/dev/null; msl auto two-try try >/dev/null
+lacks "a report sent in by someone else calls for no trial" "$(echo x | msl feedback add two-try -t "Emoji" --from https://example.com/issues/9 --tool report)" "worth refining now"
+# msl path gives the folder of a skill not tracked yet, and tracks it.
+skill "$HOME/.claude/skills/path-new" path-new
+has "path tracks a skill that was not tracked" "$(msl path path-new 2>/dev/null)" "$HOME/.claude/skills/path-new"
+check "and it is tracked from then on" msl status path-new
 
 # An entry closed by hand counts as fixed in the version in use, so an older open one is not "came back".
 echo x | msl feedback add one-try -t "Emoji in headings" --problem "$(msl problem add one-try -t "Emoji" --want "none" | sed 's/^\(p[0-9]*\).*/\1/')" >/dev/null
@@ -1700,6 +1736,17 @@ has "the update replays the change on the newer text" "$out" "late2 now runs ups
 out="$(cat "$HOME/.claude/skills/late2/SKILL.md")"
 has "the author's newer rule is there" "$out" "Rule two."
 has "and so is the user's change" "$out" "As a table."
+# A copy of the text published now, with a change of the user's: nothing newer to take.
+mkdir -p "$HOME/.claude/skills/late4" "$ls/skills/late4"
+lbody "$ls/skills/late4" late4 "Rule one." "Plain."; gc -C "$ls" add -A; gc -C "$ls" commit -qm "late4 one"
+lbody "$HOME/.claude/skills/late4" late4 "Rule one." "Plain."
+msl add late4 >/dev/null
+lbody "$HOME/.claude/skills/late4" late4 "Rule one." "As a table."
+msl keep late4 -m "table" --why "scan" >/dev/null
+out="$(msl source late4 "$ls" --path skills/late4 --ref two-skills)"
+lacks "the text published now is not taken for an earlier one" "$out" "published a newer version since"
+has "so nothing is behind" "$(msl status late4 --json)" '"behind":false'
+
 # No published text matches: both readings are offered, and dropping takes a yes.
 mkdir -p "$HOME/.claude/skills/late3" "$ls/skills/late3"
 lbody "$ls/skills/late3" late3 "Rule one." "Plain."; gc -C "$ls" add -A; gc -C "$ls" commit -qm "late3 one"
@@ -1738,11 +1785,16 @@ if command -v node >/dev/null 2>&1; then
   plock2 p1p1p1p1p1p1 "$pc"
   msl add pre >/dev/null
   check "the commit a skill was installed from is recorded" grep -q "^source_commit: $pc$" "$HOME/.meta-skill-loop/skills/pre/skill.yaml"
+  # The first update finds nothing new: the edit is found all the same, and stays.
+  mkdir -p "$HOME/stub"; printf '#!/bin/sh\nexit 0\n' > "$HOME/stub/npx"; chmod +x "$HOME/stub/npx"
+  out="$(PATH="$HOME/stub:$PATH" msl update pre)"
+  has "an edit from before tracking is found at the first update" "$out" "had been edited before it was tracked here (1 file(s) differ"
+  has "with nothing new published, the skill is up to date" "$out" "pre is up to date"
+  has "and the edit shows as the user's change" "$(msl diff pre --upstream)" "+Mine, by hand."
   lbody "$ps/skills/pre" pre "Rule two." "Plain."; gc -C "$ps" commit -qam two
   lbody "$HOME/.agents/skills/pre" pre "Rule two." "Plain."   # the installer puts the new version there
   plock2 p2p2p2p2p2p2 "$(git -C "$ps" rev-parse HEAD)"
   out="$(msl update pre)"
-  has "an edit from before tracking is found at the first update" "$out" "had been edited before it was tracked here (1 file(s) differ"
   has "and is carried over like any change" "$out" "pre now runs upstream"
   out="$(cat "$HOME/.agents/skills/pre/SKILL.md")"
   has "the new version is there" "$out" "Rule two."
@@ -1774,16 +1826,24 @@ printf '{"type":"user"}\n' > "$HOME/conv-gone.jsonl"; printf '{"type":"user"}\n'
 echo x | msl feedback add gone-skill -t "Only here" --session "$HOME/conv-gone.jsonl" >/dev/null
 echo x | msl feedback add gone-skill -t "Here too" --session "$HOME/conv-both.jsonl" >/dev/null
 echo x | msl feedback add grill-me -t "And here" --session "$HOME/conv-both.jsonl" >/dev/null
-out="$(msl remove gone-skill --forget)"
+check "one skill at a time" fails msl remove gone-skill grill-me --forget --yes
+out="$(msl remove gone-skill --forget || true)"
+has "forget first says what would go" "$out" "2 feedback entr"
+has "and deletes nothing until told to" "$out" "Nothing was deleted."
+check "the record is still there" test -d "$HOME/.meta-skill-loop/skills/gone-skill"
+# With no archive around: a copy another skill uses must still stay.
+mv "$HOME/.meta-skill-loop/archive" "$HOME/archive.aside"
+out="$(msl remove gone-skill --forget --yes)"
+mv "$HOME/archive.aside" "$HOME/.meta-skill-loop/archive"
 has "forget deletes the record" "$out" "forgot gone-skill"
 has "and says how many conversation copies went" "$out" "with 1 conversation copy only they pointed to"
 check "the record is gone" test ! -d "$HOME/.meta-skill-loop/skills/gone-skill"
 check "a copy only it used is gone" test -z "$(copied conv-gone.jsonl)"
 check "a copy another skill's entry uses stays" test -n "$(copied conv-both.jsonl)"
 check "the skill itself is untouched" test -f "$HOME/.agents/skills/gone-skill/SKILL.md"
-msl remove tmp-skill --forget >/dev/null
+msl remove tmp-skill --forget --yes >/dev/null
 check "forget also deletes what was archived under that name" test -z "$(find "$HOME/.meta-skill-loop/archive" -maxdepth 1 -name 'tmp-skill-*')"
-check "forgetting something unknown is an error" fails msl remove never-was --forget
+check "forgetting something unknown is an error" fails msl remove never-was --forget --yes
 
 echo "launcher follows the installed skill"
 hub="$HOME/.agents/skills/meta-skill-loop/scripts/msl"

@@ -707,14 +707,14 @@ source_of() { # name -> "url (path)" for display
 
 g() {
   git --no-pager -c user.name="meta-skill-loop" -c user.email="msl@localhost" \
-    -c core.autocrlf=false -c core.quotepath=false -c advice.detachedHead=false --git-dir="$GD" "$@"
+    -c core.autocrlf=false -c core.quotepath=false -c advice.detachedHead=false -c gc.auto=0 --git-dir="$GD" "$@"
 }
 
 # git in a pending-merge worktree
-gw() { local d="$1"; shift; git -C "$d" -c user.name=meta-skill-loop -c user.email=msl@localhost -c core.autocrlf=false -c core.quotepath=false "$@"; }
+gw() { local d="$1"; shift; git -C "$d" -c user.name=meta-skill-loop -c user.email=msl@localhost -c core.autocrlf=false -c core.quotepath=false -c gc.auto=0 "$@"; }
 
 use_skill() {
-  local p wt
+  local p
   require_managed "$1"
   GD="$(skill_dir "$1")/git"
   PRIMARY="$(meta_path "$1")"
@@ -727,7 +727,8 @@ use_skill() {
     fi
   elif [ ! -f "$PRIMARY/SKILL.md" ]; then
     # The folder is gone. If the skill is plainly somewhere else now (its link points
-    # to a new place, or one untracked skill of that name is installed), follow it.
+    # to a new place, or one untracked folder of that name holds a version of it), follow it.
+    sync_worktree
     p="$(moved_to "$1")"
     if [ -n "$p" ]; then
       printf '%s: its folder moved from %s to %s. The record follows it.\n' "$1" "$(tilde "$PRIMARY")" "$(tilde "$p")" >&2
@@ -736,13 +737,21 @@ use_skill() {
     fi
   fi
   [ -d "$GD" ] || return 0
-  # This command holds the workspace lock, so a git lock file in here is what a killed
-  # command left behind; git would refuse every write until it is gone.
-  rm -f "$GD"/*.lock "$GD"/refs/heads/*.lock "$GD"/refs/tags/*.lock "$GD"/msl-scratch-index.*
-  # git works on the folder the record names now: a workspace copied to another home, or
-  # a folder that moved, must not leave git on the old path. With no folder there is no
-  # work tree, and the history can still be read.
-  # (Read and written in the file itself: git will not even start on a path that is gone.)
+  # This command holds the workspace lock, and msl's git never works in the background
+  # (gc.auto=0), so a git lock file in here is what a killed command left behind; git
+  # would refuse every write until it is gone.
+  rm -f "${GD:?}"/*.lock "${GD:?}"/refs/heads/*.lock "${GD:?}"/refs/tags/*.lock "${GD:?}"/msl-scratch-index.*
+  sync_worktree
+  [ "${MSL_CMD:-}" = keep ] || follow_repo "$1"
+}
+
+# git works on the folder the record names now: a workspace copied to another home, or
+# a folder that moved, must not leave git on the old path. With no folder there is no
+# work tree, and the history can still be read.
+# (Read and written in the file itself: git will not even start on a path that is gone.)
+sync_worktree() {
+  local wt
+  [ -d "$GD" ] || return 0
   wt="$(git config --file "$GD/config" core.worktree 2>/dev/null || true)"
   if [ -d "$PRIMARY" ]; then
     if [ "$wt" != "$PRIMARY" ]; then
@@ -753,7 +762,6 @@ use_skill() {
     git config --file "$GD/config" --unset core.worktree
     git config --file "$GD/config" core.bare true
   fi
-  follow_repo "$1"
 }
 
 # Your own skill, kept in a git repository of yours: that repository is where it
@@ -761,16 +769,41 @@ use_skill() {
 # "live edits" to keep or discard; it becomes the next version here on its own. Edits
 # not committed yet stay live edits.
 follow_repo() { # name
-  local c v
+  local c h t old k v
   [ "$(meta_get "$1" kind)" = local ] && [ -d "$PRIMARY" ] || return 0
   g rev-parse -q --verify refs/heads/mine >/dev/null 2>&1 || return 0
-  [ "$(live_tree)" != "$(mine_tree)" ] || return 0
   git -C "$PRIMARY" rev-parse --show-toplevel >/dev/null 2>&1 || return 0
-  [ -n "$(git -C "$PRIMARY" ls-files -- . 2>/dev/null | sed -n 1p)" ] || return 0
-  [ -z "$(git -C "$PRIMARY" status --porcelain -- . 2>/dev/null | sed -n 1p)" ] || return 0
-  c="$(git -C "$PRIMARY" log -1 --format='%h: %s' -- . 2>/dev/null | cut -c1-80)"
+  # The last commit there that touched the folder. Only a new one is "the repository
+  # moved on": text put back by a checkout or a stash is an edit of yours undone.
+  h="$(git -C "$PRIMARY" log -1 --format=%H -- . 2>/dev/null || true)"
+  [ -n "$h" ] || return 0
+  t="$(live_tree)"
+  if [ "$t" = "$(mine_tree)" ]; then
+    [ "$(g config msl.repohead || true)" = "$h" ] || g config msl.repohead "$h"
+    return 0
+  fi
+  old="$(g config msl.repohead || true)"
+  if [ -z "$old" ] || [ "$old" = "$h" ]; then return 0; fi
+  # Nothing uncommitted in the folder, untracked files included. (Reading only: the
+  # index of the user's repository is not refreshed.)
+  [ -z "$(git --no-optional-locks -C "$PRIMARY" status --porcelain --untracked-files=all -- . 2>/dev/null | sed -n 1p)" ] || return 0
+  c="$(git -C "$PRIMARY" log -1 --format='%h: %<(60,trunc)%s' -- . 2>/dev/null | sed 's/ *$//')"
+  # An earlier version come back (another branch, a revert): its changes are what holds.
+  old="$(g log mine --format='%H %T' | awk -v t="$t" '$2 == t && !f { print $1; f = 1 }')"
   v="$(commit_version "$1" "from its repository (${c:-a commit})")" || return 0
+  g config msl.repohead "$h"
+  if [ -n "$old" ]; then
+    k="$(version_at "$old")"
+    [ -z "$k" ] || settle_changes "$1" "${k#v}" "$v"
+  fi
   printf '%s: %s is what its repository has now (%s).\n' "$1" "$v" "${c:-a commit}" >&2
+}
+
+# Does a folder hold exactly one of this skill's versions?
+on_record() { # folder
+  local t
+  t="$(tree_of_dir "$1" 2>/dev/null || true)"
+  [ -n "$t" ] && g log mine --format=%T 2>/dev/null | grep -x "$t" >/dev/null
 }
 
 # Where a skill whose recorded folder is gone lives now, when that is plain: a recorded
@@ -783,11 +816,14 @@ moved_to() { # key
   done <<EOF
 $(meta_links "$1")
 EOF
+  # Another folder of that name is this skill only if it holds a version on record: a
+  # project's own skill of the same name is a different skill.
   tracked="$(managed_folders)"
   while IFS="$TAB" read -r p phys; do
     [ -n "$p" ] || continue
     [ -z "$(tracked_as "$phys" "$tracked")" ] || continue
     case "$NL$out$NL" in *"$NL$phys$NL"*) continue ;; esac
+    on_record "$phys" || continue
     out="$out${out:+$NL}$phys"; n=$((n + 1))
   done <<EOF
 $(install_paths "$(skill_name "$1")")
@@ -931,6 +967,7 @@ checkout_mine() {
 tag_version() { # name v
   g tag "$2" || return 1
   checkout_mine "$1"
+  follow_repo "$1"   # the folder is this version now: note where its repository stands
   queue_hook version "$1" "$2"
   printf '%s\n' "$2"
 }
@@ -1024,9 +1061,10 @@ feedback_files() { # name -> the skill's entries
   return 0
 }
 
-count_open() { # name
+count_open() { # name [own: leave out reports that came from someone else]
   local f n=0
   while IFS= read -r f; do
+    if [ -n "${2:-}" ] && [ -n "$f" ] && [ -n "$(field "$f" from)" ]; then continue; fi
     [ -z "$f" ] || [ "$(field "$f" status)" != open ] || n=$((n + 1))
   done <<EOF
 $(feedback_files "$1")
@@ -1401,8 +1439,9 @@ auto_note() { # name [a trial that was just taken back]
   why="$(readiness "$1")"
   # At "try" the user asked for small fixes to be made: one complaint is reason enough
   # for a trial, which is cheap to take back. The other levels wait for a pattern.
-  if [ -z "$why" ] && [ "$level" = try ] && [ "$(count_open "$1")" != 0 ]; then
-    why="$(count_open "$1") open feedback, and small fixes are to be tried here (msl feedback list $1)"
+  # Only the user's own complaints count: a report sent in by someone else waits for them.
+  if [ -z "$why" ] && [ "$level" = try ] && [ "$(count_open "$1" own)" != 0 ]; then
+    why="$(count_open "$1" own) open feedback of the user's own, and small fixes are to be tried here (msl feedback list $1)"
   fi
   [ -n "$why" ] || return 0
   # One trial at a time, and no second try right after one failed: ask first.
@@ -1855,11 +1894,11 @@ lock_spoken_for() { # installed-name physical-dir lock-file
 }
 
 cmd_add() {
-  local target="" kind="" url="" spath="" rev="" name="" key="" dir="" primary="" first="" found agents here real p phys links="" notes="" lockf="" plug="" tracked=""
+  local target="" kind="" url="" spath="" rev="" name="" key="" as=0 dir="" primary="" first="" found agents here real p phys links="" notes="" lockf="" plug="" tracked=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --kind) need "$@"; kind="$2"; shift ;;
-      --as) need "$@"; key="$2"; shift ;;
+      --as) need "$@"; key="$2"; as=1; shift ;;
       -*) die "add: unknown option $1" ;;
       *) target="$1" ;;
     esac
@@ -1879,7 +1918,12 @@ cmd_add() {
   case "$key" in */*|.*|''|*[!A-Za-z0-9._-]*) die "invalid name '$key': use letters, digits, '.', '-' and '_'" ;; esac
   if is_managed "$key"; then
     if [ -n "$dir" ] && [ ! -f "$(meta_path "$key")/SKILL.md" ] && [ -z "$(tracked_as "$dir" "$(managed_folders)")" ]; then
-      # Its recorded folder is gone and this is where it is now: the record follows.
+      # Its recorded folder is gone. This folder is where it is now if the user says so
+      # (--as), or if it holds one of its versions; anything else is another skill.
+      GD="$(skill_dir "$key")/git"; PRIMARY="$(meta_path "$key")"; sync_worktree
+      if [ "$as" = 0 ] && ! on_record "$dir"; then
+        die "'$key' is already tracked, and its folder ($(tilde "$PRIMARY")) is gone. If this is where it moved: msl add $(tilde "$dir") --as $key. If it is another skill, give it its own name: msl add $(tilde "$dir") --as <name>"
+      fi
       p="$(meta_path "$key")"
       meta_set "$key" path "$(tilde "$dir")"
       if [ "$name" = "$key" ]; then meta_set "$key" installed_as; else meta_set "$key" installed_as "$name"; fi
@@ -2009,11 +2053,12 @@ EOF
   g tag v1
   queue_hook version "$name" v1
 
+  follow_repo "$name"   # in a git repository of the user's: note where that stands now
   printf 'added %s (%s%s) as v1\n  %s\n%s' "$name" "$kind" "${url:+, from $(source_of "$name")}" "$(tilde "$PRIMARY")" "$notes"
   # A record of this name was archived earlier (msl remove): this one starts afresh.
   for p in "$MSL_HOME"/archive/"$name"-[0-9]*/; do
     [ -f "$p/skill.yaml" ] && [ "$(field "$p/skill.yaml" name)" = "$name" ] || continue
-    printf 'note: an earlier record of %s is archived in %s. This is a new one, starting at v1. To go on with the old one instead: msl remove %s --forget, then move that folder to %s\n' \
+    printf 'note: an earlier record of %s is archived in %s. This is a new one, starting at v1. To go on with the old one instead: msl remove %s (this new one is archived too), then move that older folder to %s\n' \
       "$name" "$(tilde "${p%/}")" "$name" "$(tilde "$(skill_dir "$name")")"
     break
   done
@@ -2072,12 +2117,12 @@ EOF
 }
 
 cmd_remove() {
-  local name="" forget=0 dest d f s n=0 list=""
+  local name="" forget=0 yes=0 dest d f s n=0 list=""
   while [ $# -gt 0 ]; do
-    case "$1" in --forget) forget=1 ;; -*) die "remove: unknown option $1" ;; *) name="$1" ;; esac
+    case "$1" in --forget) forget=1 ;; --yes) yes=1 ;; -*) die "remove: unknown option $1" ;; *) [ -z "$name" ] || die "remove: one skill at a time"; name="$1" ;; esac
     shift
   done
-  [ -n "$name" ] || die "usage: msl remove <name> [--forget]"
+  [ -n "$name" ] || die "usage: msl remove <name> [--forget [--yes]]"
   case "$name" in */*|.*) die "invalid skill name '$name'" ;; esac
   if [ "$forget" = 1 ]; then
     # Delete what is kept about this skill: its record, records archived under its
@@ -2089,6 +2134,18 @@ cmd_remove() {
       set -- "$@" "${d%/}"
     done
     [ $# -gt 0 ] || die "nothing is kept about '$name' here"
+    if [ "$yes" = 0 ]; then
+      # This cannot be undone: say what goes, and go ahead only when told to.
+      printf 'This deletes what is kept about %s, for good:\n' "$name"
+      for d in "$@"; do
+        printf '  %s: %s version(s), %s change(s), %s feedback entr(ies)\n' "$(tilde "$d")" \
+          "$(git --git-dir="$d/git" tag 2>/dev/null | grep -c '^v[0-9]' || true)" \
+          "$(find "$d/changes" -name 'c*.md' 2>/dev/null | grep -c . || true)" "$(find "$d/feedback" -name 'fb-*.md' 2>/dev/null | grep -c . || true)"
+      done
+      printf 'and the conversation copies only those entries point to. The skill itself is not touched.\n'
+      printf 'Nothing was deleted. To go ahead (ask the user first): msl remove %s --forget --yes\n' "$name"
+      return 1
+    fi
     for d in "$@"; do
       for f in "$d"/feedback/*.md; do
         [ -f "$f" ] || continue
@@ -2098,9 +2155,10 @@ cmd_remove() {
       rm -rf "$d"
     done
     while IFS= read -r s; do
-      case "$s" in "$MSL_HOME"/sessions/*) ;; *) continue ;; esac
+      case "$s" in */../*) continue ;; "$MSL_HOME"/sessions/*) ;; *) continue ;; esac
       [ -f "$s" ] || continue
-      if grep -l -F -x "session: $(tilde "$s")" "$MSL_HOME"/skills/*/feedback/*.md "$MSL_HOME"/archive/*/feedback/*.md >/dev/null 2>&1; then continue; fi
+      # (A pattern that matches no file makes grep fail even when another file matched: go by what it lists.)
+      if [ -n "$(grep -l -F -x -- "session: $(tilde "$s")" "$MSL_HOME"/skills/*/feedback/*.md "$MSL_HOME"/archive/*/feedback/*.md 2>/dev/null || true)" ]; then continue; fi
       rm -f "$s"; n=$((n + 1))
     done <<EOF
 $(printf '%s' "$list" | sort -u)
@@ -2219,7 +2277,13 @@ status_json() { # [name]
   printf '}\n'
 }
 
-cmd_path() { use_skill "${1:?usage: msl path <name>}"; printf '%s\n' "$PRIMARY"; }
+cmd_path() {
+  local name="${1:?usage: msl path <name>}"
+  if ! is_managed "$name" && [ -z "$(key_for "$name")" ]; then cmd_add "$name" >&2; fi
+  use_skill "$name"
+  [ "$(meta_get "$name" kind)" != plugin ] || warn "$name comes with a plugin: its folder is replaced with every plugin version, so don't edit it (msl refine $name says what to do instead)"
+  printf '%s\n' "$PRIMARY"
+}
 
 cmd_feedback() {
   local sub="${1:-}"
@@ -2546,6 +2610,7 @@ cmd_discard() {
   [ -n "$name" ] || die "usage: msl discard <name>"
   use_skill "$name"
   no_plugin_writes "$name"
+  [ -d "$PRIMARY" ] || die "skill folder missing: $(tilde "$PRIMARY")"
   is_dirty || { printf '%s has no live edits\n' "$name"; return 0; }
   autosave
   g rev-parse -q --verify refs/stash > "$GD/msl-discarded" || true
@@ -2947,6 +3012,7 @@ published_before() { # clone path tip-tree
     git -C "$tmp" checkout -q --detach "$c" >/dev/null 2>&1 || continue
     [ -f "$tmp/${spath:-.}/SKILL.md" ] || continue
     t="$(tree_of_dir "$tmp/${spath:-.}")"
+    [ "$t" != "$3" ] || continue
     if [ "$t" = "$mt" ]; then hit="$(printf '%s' "$c" | cut -c1-12) $t"; break; fi
     if [ -z "$seen" ] && [ "$t" = "$v1" ]; then seen="$(printf '%s' "$c" | cut -c1-12) $t"; fi
   done
@@ -2973,8 +3039,11 @@ pristine_check() { # name
     t="$(tree_of_dir "$tmp/${spath:-.}")"
     rm -rf "$tmp"
   else
-    rm -rf "$tmp"
-    return 0   # not reachable now: asked again at the next update
+    rm -rf "${tmp:?}"
+    # Not reachable now: asked again at the next update, three times in all.
+    n="$(g config msl.pristinetries || true)"; n=$((${n:-0} + 1))
+    if [ "$n" -ge 3 ]; then g config msl.pristine unknown; else g config msl.pristinetries "$n"; fi
+    return 0
   fi
   # What the installer wrote, as far as it can be known: the published files, less the
   # ones that are not in the folder.
@@ -2987,8 +3056,11 @@ pristine_check() { # name
   t="$(GIT_INDEX_FILE="$idx" g write-tree)"
   rm -f "$idx"
   if [ "$t" = "$(g rev-parse "$root^{tree}")" ]; then g config msl.pristine same; return 0; fi
-  b="$(g commit-tree "$t" -m "upstream: as installed" -m "Upstream-Rev: $(g log -1 --format=%B "$root" | awk '/^Upstream-Rev: /{ print $2 }')")"
+  # It follows the first upstream commit, so older versions still find their base; with
+  # nothing newer recorded it is the newest upstream, and your version is built on it.
+  b="$(g commit-tree "$t" -p "$root" -m "upstream: as installed" -m "Upstream-Rev: $(g log -1 --format=%B "$root" | awk '/^Upstream-Rev: /{ print $2 }')")"
   g update-ref refs/msl/base/installed "$b"
+  [ "$(g rev-parse upstream)" != "$root" ] || g update-ref refs/heads/upstream "$b"
   n="$(g diff --no-renames --name-only "$b" "$root" | grep -c . || true)"
   v="$(next_version)"
   c="$(g commit-tree "$(mine_tree)" -p mine -m "$v: edits from before the skill was tracked count as yours" -m "Base: $b")" || version_failed "$name"
@@ -3471,7 +3543,7 @@ removed_at_review() { # name wt reviewed-commit ids
 
 # The replayed result becomes the next version.
 update_apply() { # name msg fixes
-  local name="$1" msg="$2" fixes="$3" wt rev v c id prev extra f summary="" list old block="" kept rewritten skipped out
+  local name="$1" msg="$2" fixes="$3" wt rev v c id prev extra f summary="" list old block="" kept rewritten skipped out result
   wt="$(merge_dir "$name")"
   replay_waiting "$name" || die "no update is waiting for $name"
   [ -z "$(rs_get "$name" todo)" ] || die "the update of $name is not finished. $(replay_where "$name")"
@@ -3492,6 +3564,7 @@ update_apply() { # name msg fixes
   v="$(next_version)"
   # Edits made in the worktree during review are part of the result: one more change.
   extra="$(wt_commit "$wt" "adjusted during review")" || version_failed "$name"
+  result="$(git -C "$wt" rev-parse 'HEAD^{tree}')"   # what was reviewed, whatever the checks below leave in the folder
   kept="$(rs_get "$name" kept)"; rewritten="$(rs_get "$name" rewritten)"; skipped="$(rs_get "$name" skipped)"
   if [ -n "$extra" ]; then
     out="$(removed_at_review "$name" "$wt" "$extra" "$kept $rewritten")"
@@ -3504,7 +3577,7 @@ update_apply() { # name msg fixes
       extra=""
     fi
   fi
-  c="$(g commit-tree "$(git -C "$wt" rev-parse 'HEAD^{tree}')" -p mine -p upstream -m "$v: took upstream $rev${msg:+; $msg}" -m "Upstream-Rev: $rev${NL}Base: $(g rev-parse upstream)")" || version_failed "$name"
+  c="$(g commit-tree "$result" -p mine -p upstream -m "$v: took upstream $rev${msg:+; $msg}" -m "Upstream-Rev: $rev${NL}Base: $(g rev-parse upstream)")" || version_failed "$name"
   g update-ref refs/heads/mine "$c" || version_failed "$name"
   tag_version "$name" "$v" >/dev/null || version_failed "$name"
   # Bring the records in line with what happened to each change.
@@ -3550,7 +3623,7 @@ update_apply() { # name msg fixes
   drop_merge "$name"
   printf '%s: %s now runs upstream %s%s%s\n' "$v" "$name" "$rev" "$list" "${summary:+ ($summary)}"
   printf 'Read what the author changed against your own changes: msl diff %s %s %s. Undo this update: msl undo %s\n' "$name" "$prev" "$v" "$name"
-  settled_note "$name" "$v"
+  [ -n "$skipped" ] || settled_note "$name" "$v"   # a change given up just reopened what it fixed
 }
 
 # The changes you have made to a skill, and how each went.
@@ -3788,7 +3861,7 @@ Skills
   msl add [name|path] [--as <key>]   start tracking a skill (not modified); no name: list installed skills
   msl source <name> [<git-url> [--path dir] [--ref ref]]   where it comes from; set it for a skill copied by hand
   msl link <name>                    make other tool folders' copies links to the skill's one folder
-  msl remove <name> [--forget]       stop tracking it (record archived, or deleted; skill untouched)
+  msl remove <name> [--forget [--yes]]  stop tracking it (record archived, or deleted; skill untouched)
   msl auto [<name>] [off|notice|propose|try]   how much happens unasked (default: off)
   msl confirm <name> <cN>            a change on trial stays
 
@@ -3812,6 +3885,7 @@ main() {
     version|--version|help|-h|--help) ;;
     *) usage >&2; exit 2 ;;
   esac
+  MSL_CMD="$cmd"
   # Run from a folder that no longer exists (deleted by an earlier command): git needs one.
   pwd -P >/dev/null 2>&1 || cd "$HOME" 2>/dev/null || cd /
   case "$cmd" in version|--version|help|-h|--help) ;; *) lock_workspace ;; esac

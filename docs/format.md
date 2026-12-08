@@ -14,7 +14,7 @@ The container is fixed (where things are stored, and in what form). What you do 
 
 Every JSON object starts with `"msl": "<version>", "format": 1`. Values are strings, except the few numbers, booleans and lists shown. Text is passed through as stored, not re-encoded: an entry that is not valid UTF-8 gives JSON that isn't either. (One-line values have control characters turned into spaces when they are written.)
 
-Exit status: `0` done; `1` refused or failed, with one `msl: …` line on standard error saying why; `2` a command that doesn't exist. Fields can be added in later versions: ignore the ones you don't know. `workspace.yaml` carries the same `format`; an `msl` that meets a greater one stops and asks to be updated, and a reader of the files should do the same.
+Exit status: `0` done; `1` refused, failed, or (for `update`) a skill was skipped, and the output says why, an error as one `msl: …` line on standard error; `2` a command that doesn't exist. Fields can be added in later versions: ignore the ones you don't know. `workspace.yaml` carries the same `format`; an `msl` that meets a greater one stops and asks to be updated, and a reader of the files should do the same.
 
 ## Layout
 
@@ -120,7 +120,7 @@ JSON adds `state`: `open`, `fixed`, `regressed` (open again after a fix), `decli
 - A version's message has a line `Base: <commit on upstream>`: the published version it is built on. Versions from before 0.4 lack it, and so does the `v1` of a skill that had a source when it was first tracked; for them it is the last upstream commit in their history. A version that took an update has `upstream` as its second parent and an `Upstream-Rev:` line.
 - `refs/msl/changes/c<n>` points at each change's current commit (the `commit` in its record). `refs/msl/kept/…` and `refs/msl/base/…` are msl's own, like the `commit.<revision>` lines.
 - A `Base:` is normally a commit on `upstream`. Two cases name a published text found later: a source given to a hand copy (`msl source` looks the copy up in the source's history and makes that the first `upstream` commit), and a `skills-cli` skill that was edited before it was tracked (`refs/msl/base/installed`: what the installer wrote).
-- A `local` skill whose folder is in a git repository of the user's gets a version whenever that repository has new committed text for it (`vN: from its repository (<commit>: <subject>)`). Text not committed there yet is live edits.
+- A `local` skill whose folder is in a git repository of the user's gets a version when a new commit there changes it (`vN: from its repository (<commit>: <subject>)`); when that brings back the text of an earlier version, the changes made after that version are marked undone, as a rollback does. Text not committed is live edits, and so is committed text put back by a checkout. `msl` only reads that repository.
 
 Your version is always "the base, plus the changes whose status is local, trial or offered, in order". `msl update` relies on that: it applies those commits to the new published version one by one.
 
@@ -150,7 +150,7 @@ Don't commit to these branches yourself. Use `msl keep`, `msl undo`, `msl update
 | take a change back | `msl undo <skill> [cN]` |
 | record what was sent to the author | `msl share <skill> --sent <url> [--changes ids] [--feedback ids]` |
 
-`--why` may be left out of `keep`, except with `--trial`; `--trial` is refused unless the skill's level is `try` (`msl auto`). `msl update <skill> --take-upstream` needs `--yes` when it would drop changes. `--field` is on `feedback add` only.
+`--why` may be left out of `keep`, except with `--trial`; `--trial` is refused unless the skill's level is `try` (`msl auto`). `msl update <skill> --take-upstream` needs `--yes` when it would drop changes. `msl path <skill>` prints the folder alone on standard output, and tracks the skill if it wasn't. `--field` is on `feedback add` only.
 
 You may also write these files directly: a new entry file (with a fresh id from the same numbering), or a header field of your own on an existing record. Hold the workspace lock while you do, the way `msl` does: `mkdir ~/.meta-skill-loop/lock && echo $$ > ~/.meta-skill-loop/lock/pid`, write, then remove the `lock` folder. If `mkdir` fails, a command is running: wait and try again. (`msl` takes over a lock whose process is gone.) Leave msl's own fields, the git dir, and an update in progress to `msl`.
 
@@ -164,7 +164,7 @@ An executable `~/.meta-skill-loop/hooks/feedback` runs after an entry is logged,
 
 ## Leaving
 
-Nothing is tied to this tool. `msl remove <skill>` archives the record (in `archive/<skill>-<time>/`) and leaves the skill exactly as it is, your changes included. To go on with an archived record, move that folder back to `skills/<skill>/` while no command runs; `msl add` alone starts a new record at v1. `msl remove <skill> --forget` deletes the record instead, with earlier archives of it and the conversation copies only its entries pointed to. The versions are a normal git repository, the rest is Markdown. A skill never needs meta-skill-loop to run.
+Nothing is tied to this tool. `msl remove <skill>` archives the record (in `archive/<skill>-<time>/`) and leaves the skill exactly as it is, your changes included. To go on with an archived record, move that folder back to `skills/<skill>/` while no command runs; `msl add` alone starts a new record at v1. `msl remove <skill> --forget` says what it would delete and, with `--yes`, deletes the record instead, with earlier archives of it and the conversation copies only its entries pointed to. The versions are a normal git repository, the rest is Markdown. A skill never needs meta-skill-loop to run.
 
 ## Stability
 
