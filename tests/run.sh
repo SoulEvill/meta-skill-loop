@@ -26,10 +26,21 @@ fails() { ! "$@" >/dev/null 2>&1; }                  # command...
 fails_on() { local in="$1"; shift; ! printf '%s' "$in" | "$@" >/dev/null 2>&1; }  # stdin, command...
 msl() { "$SH" "$HOME/.meta-skill-loop/bin/msl" "$@"; }
 
+HOMES=""
+cleanup() { # the throwaway homes made here, and nothing else
+  local h
+  cd /
+  printf '%s\n' "$HOMES" | while IFS= read -r h; do
+    case "$h" in */"msl home."??????) rm -rf "$h" ;; esac
+  done
+}
+trap cleanup EXIT
 new_home() {
   # A space in the path on purpose: macOS user names and folders often have one.
   HOME="$(mktemp -d "${TMPDIR:-/tmp}"/"msl home.XXXXXX")"
-  HOME="$(printf '%s' "$HOME" | sed 's#//*#/#g')"   # macOS TMPDIR ends in a slash
+  HOME="$(cd "$HOME" && pwd -P)"   # where it really is (macOS: /var is a link), as msl prints it
+  HOMES="$HOMES
+$HOME"
   export HOME
   unset MSL_HOME CLAUDE_CODE_SESSION_ID CLAUDECODE
   export MSL_BASH="$SH"   # the launcher runs msl with the bash under test
@@ -43,6 +54,7 @@ skill() { # dir name [body]
 
 state_of() { msl status "$1" | awk -v n="$1" '$1 == n { print $5 }'; }
 version_of() { msl status "$1" | awk -v n="$1" '$1 == n { print $3 }'; }
+open_trial_of() { grep -l '^status: trial$' "$HOME/.meta-skill-loop/skills/$1/changes/"c*.md | sed 's#.*/##; s#\.md$##'; }
 fb() { printf 'fb-%s-%s' "$(awk '/^id: /{ print $2 }' "$HOME/.meta-skill-loop/workspace.yaml")" "$1"; }
 
 lock() { # name rev
@@ -602,7 +614,9 @@ out="$(msl update replay --no-fetch)"
 has "a broken change stops again" "$out" 'c2 ("three lines"): does not fit the new text'
 out="$(msl update replay --skip)"
 has "skip gives the change up" "$out" 'c2 ("three lines"): given up'
-has "and the update applies, since nothing was rewritten" "$out" "(gave up c2)"
+has "and the result waits for review: giving a change up is a judgment" "$out" "Ready for review; the live skill is unchanged"
+has "the live skill still has the change meanwhile" "$(cat "$rp/SKILL.md")" "three lines at most."
+has "applying it says what was given up" "$(msl update replay --apply)" "(gave up c2)"
 has "the live skill is upstream's text there" "$(cat "$rp/SKILL.md")" "Keep answers under five lines."
 check "the given-up change is recorded as undone" grep -q '^status: undone$' "$HOME/.meta-skill-loop/skills/replay/changes/c2.md"
 # Undoing an update goes back to the version before it, and brings the change back.
@@ -720,6 +734,10 @@ has "msl never writes into a plugin's folder: no discard" "$(msl discard plug 2>
 has "content that changed in place is recorded as published" "$(msl update plug)" "plug updated to upstream 1.0.0"
 has "the plugin's text was left as it was" "$(cat "$pc/1.0.0/skills/plug/SKILL.md")" "Refreshed in place."
 has "share points at the plugin's source" "$(msl share plug)" "source: https://github.com/acme/toolkit.git"
+out="$(msl refine plug)"
+has "refine on a plugin skill says not to edit its folder" "$out" "do not edit its folder"
+has "and offers a copy of the user's own" "$out" "--as plug-mine"
+lacks "it does not say to keep an edit there" "$out" "msl keep plug"
 # A copy of it made to change it is a skill of its own, and the plugin's folder is never linked away.
 cp -R "$pc/1.0.0/skills/plug" "$HOME/.claude/skills/plug"
 out="$(msl add "$HOME/.claude/skills/plug" --as plug-mine)"
@@ -865,12 +883,16 @@ lacks "and nothing is reported as not taken" "$(msl status rb)" "not in your ver
 rbfiles "Always be short." "Notes two."
 lock rb b3b3b3b3b3b3
 msl update rb --no-fetch >/dev/null
-has "covered records the change as taken by the author" "$(msl update rb --covered 2>&1)" 'c2 ("always"): no longer needed, the new upstream covers it'
+out="$(msl update rb --covered 2>&1)"
+has "covered records the change as taken by the author" "$out" 'c2 ("always"): no longer needed, the new upstream covers it'
+has "and waits for review too" "$out" "Ready for review"
+msl update rb --apply >/dev/null
 check "as adopted" grep -q '^status: adopted$' "$HOME/.meta-skill-loop/skills/rb/changes/c2.md"
 rbfiles "Always be short." "Notes three."
 lock rb b4b4b4b4b4b4
 msl update rb --no-fetch >/dev/null
-out="$(msl update rb --skip)"
+msl update rb --skip >/dev/null
+out="$(msl update rb --apply)"
 has "skip gives a change up and reopens what it fixed" "$out" "reopened $rf"
 check "the entry is open again" grep -q '^status: open$' "$HOME/.meta-skill-loop/skills/rb/feedback/$rf.md"
 has "with nothing of yours left it says so plainly" "$out" "rb now runs upstream b4b4b4b4b4b4 (gave up c1)"
@@ -1126,7 +1148,7 @@ mkdir -p "$HOME/chats/a" "$HOME/chats/b"
 echo '{"chat":"A"}' > "$HOME/chats/a/session.jsonl"; echo '{"chat":"B"}' > "$HOME/chats/b/session.jsonl"
 sa="$(echo x | msl feedback add ignored -t a --session "$HOME/chats/a/session.jsonl" | awk 'NR == 1 { print $1 }')"
 echo x | msl feedback add ignored -t b --session "$HOME/chats/b/session.jsonl" >/dev/null
-check "each feedback keeps its own conversation" grep -q '"A"' "$(msl feedback list ignored --all | awk -v id="$sa" '$0 == "id: " id { f = 1 } f && /^session: / { print $2; exit }' | sed "s#^~#$HOME#")"
+check "each feedback keeps its own conversation" grep -q '"A"' "$(msl feedback list ignored --all | awk -v id="$sa" '$0 == "id: " id { f = 1 } f && !d && /^session: / { print $2; d = 1 }' | sed "s#^~#$HOME#")"
 
 # Taking upstream as published is a valid decision while a merge waits for review.
 msl update pending --no-fetch >/dev/null 2>&1 || true
@@ -1165,6 +1187,21 @@ out="$(msl feedback list untouched --json)"
 check "feedback JSON stays valid with a trailing backslash-n" json_ok <<<"$out"
 has "the same heading twice is one section" "$out" '"seen":"it printed a literal \\n\n\nagain"'
 has "a heading in another language keeps its letters" "$out" '"qué_pasó":"nada"'
+# The same under any locale, and text that is not valid UTF-8 stops nothing (macOS sed and awk would).
+has "the same in a UTF-8 locale" "$(LC_ALL=en_US.UTF-8 msl feedback list untouched --json 2>&1)" '"qué_pasó":"nada"'
+printf 'caf\351 au lait\n\n## R\351sum\351\nlatin-1 bytes\n' | LC_ALL=en_US.UTF-8 msl feedback add untouched -t "bytes $(printf '\351')" >/dev/null
+out="$(LC_ALL=en_US.UTF-8 msl feedback list untouched --json 2>&1)"
+has "an entry with bytes that are not UTF-8 is logged and listed" "$out" 'latin-1 bytes'
+lacks "without an error" "$out" "msl:"
+# A hook is the user's program: it runs in the user's locale, not msl's.
+mkdir -p "$HOME/.meta-skill-loop/hooks"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\necho "locale ${LC_ALL-unset}" > "$HOME/hooklc.log"\n' > "$HOME/.meta-skill-loop/hooks/feedback"; chmod +x "$HOME/.meta-skill-loop/hooks/feedback"
+echo x | LC_ALL=en_US.UTF-8 msl feedback add untouched -t "hook locale" >/dev/null
+has "a hook gets the user's locale back" "$(cat "$HOME/hooklc.log")" "locale en_US.UTF-8"
+( unset LC_ALL; echo x | msl feedback add untouched -t "hook locale unset" >/dev/null )
+has "or none, when the user set none" "$(cat "$HOME/hooklc.log")" "locale unset"
+rm "$HOME/.meta-skill-loop/hooks/feedback"
 # Tabs in a summary don't shift the columns other tools read.
 echo "T." >> "$HOME/.cursor/skills/untouched/SKILL.md"; msl keep untouched -m "tab	in the summary" >/dev/null
 has "a tab in a summary is a space in history --json" "$(msl history --json untouched)" '"change":"tab in the summary","live":true'
@@ -1392,6 +1429,115 @@ msl feedback mark "$bs" declined >/dev/null
 check "and survives a later change to the entry" grep -qF 'x_note: a\tb' "$bsf"
 check "with the entry closed" grep -q '^status: declined$' "$bsf"
 check "skill.yaml stays readable by others" test -n "$(find "$HOME/.meta-skill-loop/skills/ownsk/skill.yaml" -perm -044)"
+
+
+echo "review round 5"
+# Running a skill as published when the newest upstream is already the base: the user's changes go.
+r4body "$top" "Rule one, rewritten." "Mine again.
+"; msl keep top -m "mine again" --why "wanted" >/dev/null
+tc="$(msl changes top --json | sed 's/.*"id":"\(c[0-9]*\)"[^}]*"title":"mine again".*/\1/')"
+out="$(msl update top --take-upstream --no-fetch)"
+has "take-upstream with nothing new still drops the user's changes" "$out" "as published. Your changes are dropped, not lost"
+lacks "the skill is the published text" "$(cat "$top/SKILL.md")" "Mine again."
+check "the change is recorded as undone" grep -q '^status: undone$' "$HOME/.meta-skill-loop/skills/top/changes/$tc.md"
+msl undo top >/dev/null
+has "undo brings the changes back" "$(cat "$top/SKILL.md")" "Mine again."
+check "and the change is the user's again" grep -q '^status: local$' "$HOME/.meta-skill-loop/skills/top/changes/$tc.md"
+has "with nothing of the user's, it is simply up to date" "$(msl update tr4 --take-upstream 2>&1 || true)" "tr4"
+
+# A change on trial is not offered to the author yet.
+msl auto top try >/dev/null
+r4body "$top" "Rule one, rewritten." "Mine again, briefly.
+"; msl keep top -m "briefly" --why "wanted" --trial >/dev/null
+tt="$(open_trial_of top)"
+out="$(msl share top)"
+has "share lists a trial apart" "$out" "On trial, so not to be offered yet"
+has "a patch of a trial is refused" "$(msl share top --patch "$tt" 2>&1 || true)" "is still on trial"
+msl confirm top "$tt" >/dev/null
+has "once confirmed its patch is given" "$(msl share top --patch "$tt")" "+Mine again, briefly."
+
+# The change's ref and record follow the commit that applies it now.
+tg="$HOME/.meta-skill-loop/skills/top/git"
+check "the ref of a change names the commit in its record" test "$(git --git-dir="$tg" rev-parse "refs/msl/changes/$tt")" = "$(awk '/^commit: /{ print $2 }' "$HOME/.meta-skill-loop/skills/top/changes/$tt.md")"
+
+# msl source may point back at an older text: it is new to this skill all the same.
+gc -C "$r4" tag older HEAD~1
+out="$(msl source top "$r4" --path skills/top --ref older)"
+has "a source that goes back to an older text is not called taken" "$out" "is not in your version yet"
+lacks "nor already built on" "$out" "already built on"
+has "status says an update is there" "$(msl status top --json)" '"behind":true'
+msl source top "$r4" --path skills/top >/dev/null
+skill "$HOME/.cursor/skills/relsrc" relsrc "Rule."
+msl add relsrc >/dev/null
+( cd "$(dirname "$r4")" && msl source relsrc "$(basename "$r4")" --path skills/top >/dev/null )
+has "a folder given by a relative path is recorded whole" "$(sed -n 's/^source_url: //p' "$HOME/.meta-skill-loop/skills/relsrc/skill.yaml")" "$r4"
+check "so an update finds it from anywhere" msl update relsrc --check
+
+# Trials: only the text, not what a file may do; file names are shown as they are.
+tr5="$HOME/.cursor/skills/tr5"
+skill "$tr5" tr5 "Answer."; echo "note" > "$tr5/notes.md"
+msl add tr5 >/dev/null; msl auto tr5 try >/dev/null
+chmod +x "$tr5/notes.md"
+if [ "$(git --git-dir="$HOME/.meta-skill-loop/skills/tr5/git" config core.filemode || echo true)" != false ]; then
+  has "a trial may not make a file runnable" "$(msl keep tr5 -m x --why x --trial 2>&1 || true)" "changes what a file may do"
+fi
+chmod -x "$tr5/notes.md"
+echo "new" > "$tr5/caf$(printf '\303\251').md"
+has "a file name outside ASCII is shown as it is" "$(msl keep tr5 -m x --why x --trial 2>&1 || true)" "caf$(printf '\303\251').md"
+rm "$tr5/caf$(printf '\303\251').md"
+
+# The record, as other tools read it.
+echo "More." >> "$tr5/SKILL.md"; msl keep tr5 -m "more" --why "wanted" >/dev/null
+out="$(msl changes tr5 --json)"
+has "a change that fixed nothing says so with an empty list" "$out" '"fixes":[]'
+out="$(msl changes tr5 c1 --json)"
+check "one change is JSON too" json_ok <<<"$out"
+has "with the change in it" "$out" '"change":{"id":"c1"'
+m1="$(echo x | msl feedback add tr5 -t "Marked by hand" | awk 'NR == 1 { print $1 }')"
+msl feedback mark "$m1" applied --fixed-in "$(version_of tr5)" >/dev/null
+has "an entry marked fixed by hand is on the change's list" "$(msl changes tr5 --json)" "\"fixes\":[\"$m1\"]"
+msl feedback mark "$m1" open >/dev/null
+has "and off it when reopened" "$(msl changes tr5 --json)" '"fixes":[]'
+check "fixes is not a field others may set on an entry" fails_on x msl feedback add tr5 -t "Reserved" --field fixes=fb-1
+# shellcheck disable=SC2016
+printf 'What happened.\n\n```\n## not a section\n```\n\n## Wanted\n\nBetter.\n' | msl feedback add tr5 -t "Fenced" >/dev/null
+out="$(msl feedback list tr5 --json)"
+check "feedback --json stays valid" json_ok <<<"$out"
+lacks "a heading inside a code block is not a section" "$out" '"not_a_section"'
+has "the real section is" "$out" '"wanted":"Better."'
+# One complaint about a change that also sits in the problem it fixed is counted once.
+o1="$(echo x | msl feedback add tr5 -t "Wordy" | awk 'NR == 1 { print $1 }')"
+msl problem add tr5 -t "Too wordy" --want "Short" --entries "$o1" >/dev/null
+echo "Be short." >> "$tr5/SKILL.md"; msl keep tr5 -m "short" --why "too wordy" --fixes "$o1" >/dev/null
+oc="$(msl changes tr5 --json | sed 's/.*"id":"\(c[0-9]*\)"[^}]*"title":"short".*/\1/')"
+echo x | msl feedback add tr5 -t "Still wordy" --problem p1 --change "$oc" >/dev/null
+has "one entry counts once against a change" "$(msl changes tr5 --json)" '"outcome_detail":"1 open complaint(s) since"'
+
+# A complaint about a trial that can't be undone alone says why.
+has "the reason a trial could not be taken back is given" "$(echo x | msl feedback add tr4 -t "Brief once more" --change c3 2>&1 || true)" "tr4"
+
+# A workspace written by a newer msl is not touched by an older one.
+sed 's/^format: 1$/format: 2/' "$HOME/.meta-skill-loop/workspace.yaml" > "$HOME/x" && mv "$HOME/x" "$HOME/.meta-skill-loop/workspace.yaml"
+has "a newer workspace format stops msl" "$(msl status 2>&1 || true)" "written by a newer meta-skill-loop (format 2"
+check "with an error" fails msl feedback list
+sed 's/^format: 2$/format: 1/' "$HOME/.meta-skill-loop/workspace.yaml" > "$HOME/x" && mv "$HOME/x" "$HOME/.meta-skill-loop/workspace.yaml"
+check "the same format runs" msl status
+
+# A home folder reached through a link (macOS: /var): folders are compared by where they really are.
+real="$HOME"
+ln -s "$real" "$real.link"
+HOME="$real.link"
+lp="$real/.claude/plugins/cache/mkt/toolkit"
+# shellcheck disable=SC2088
+has "a skill in a linked home shows under ~" "$(msl status tr5)" "~/.cursor/skills/tr5"
+has "its path is the real one" "$(msl path tr5)" "$real/.cursor/skills/tr5"
+if command -v node >/dev/null 2>&1; then
+  printf '{"version":2,"plugins":{"toolkit@mkt":[{"scope":"user","installPath":"%s","version":"1.1.0"}]}}' "$lp/1.1.0" > "$HOME/.claude/plugins/installed_plugins.json"
+  has "the installed plugin version is found through the link" "$(msl path plug)" "/toolkit/1.1.0/skills/plug"
+  rm "$HOME/.claude/plugins/installed_plugins.json"
+fi
+HOME="$real"
+rm "$real.link"
 
 echo "remove"
 skill "$HOME/.agents/skills/tmp-skill" tmp-skill

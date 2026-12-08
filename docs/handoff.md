@@ -2,7 +2,7 @@
 
 Rewritten at the end of every working session, so the next session (human or agent, local or cloud) can pick up. It's a snapshot, not a history: git log has the history. For the design, see [design.md](design.md); for the record's format, [format.md](format.md). The code is the source of truth.
 
-_Last updated: 2026-12-07. 0.4.0 is built on the branch `claude/exciting-feynman-a88nnt`: the design the user approved ("one record per skill") in all seven steps. Not merged, not tagged; no pull request is open._
+_Last updated: 2026-12-08. 0.4.0 is built on the branch `claude/exciting-feynman-a88nnt`: the design the user approved ("one record per skill") in all seven steps. Not merged, not tagged; no pull request is open._
 
 ## Where things stand
 
@@ -11,7 +11,7 @@ _Last updated: 2026-12-07. 0.4.0 is built on the branch `claude/exciting-feynman
   1. **Simple surface.** Five things a user says, one `msl` command each: `feedback add` (tracks a skill the first time), `refine`, `undo`, `update` (one skill or all), `share`. One rule for when to ask: before a judgment changes what a skill does, or before anything leaves the machine. `msl` prints the next step after every command.
   2. **Open contract.** `--json` on every read command, `--field` for a writer's own header fields (`x_` is reserved for others), `hooks/feedback` and `hooks/version`, unknown fields preserved, `msl add <path> --as <name>` for two skills of one name. Published in `docs/format.md`.
   3. **The record.** `msl keep --why` makes a version and a change (`changes/cN.md`: reason, status, what it fixed, its commit). Problems (`problems/pN.md`) group entries. How a change went and a problem's state are computed, never stored.
-  4. **Update by replay.** Each change is cherry-picked onto the new published version: kept, already there (adopted), or does not fit (the agent rewrites it from its reason; the user reviews; `--apply`). Applies at once when nothing was rewritten. Every version names its base (`Base:` line), so an update can be undone and redone.
+  4. **Update by replay.** Each change is cherry-picked onto the new published version: kept, already there (adopted), or does not fit (the agent rewrites it from its reason; the user reviews; `--apply`). Applies at once when every change carried over as it was; a change that was rewritten, given up (`--skip`) or called covered (`--covered`) makes the result wait for `--apply`. Every version names its base (`Base:` line), so an update can be undone and redone.
   5. **Share both ways.** `msl share` lists what could go to the author, `--patch cN` gives one change as a patch, `--sent <url>` records where it went. `feedback add --from <url>` takes a report in, once per address.
   6. **More sources.** Project installs (`skills-lock.json`), any git repository (`msl source`), Claude Code plugins (read only: feedback and reports; msl never writes into a plugin's folder).
   7. **Doing more unasked**, off by default: `msl auto [<name>] notice|propose|try`. `try` keeps a small wording change on trial; a complaint that names it takes it back.
@@ -20,8 +20,9 @@ _Last updated: 2026-12-07. 0.4.0 is built on the branch `claude/exciting-feynman
 
 ## Reviewed and tested
 
-- **`tests/run.sh`: 581 checks**, bash 5 here. `tests/lint-skills.sh`, `shellcheck`, and `tests/package.sh` (real `skills` CLI) pass.
-- **Four independent reviews** during the build (steps 1–2, 3–4, 5–7, then texts/docs and the round-4 fixes). Each found real bugs; every finding is fixed with a regression test (sections "review round 3", "review round 4", and the replay sections in `tests/run.sh`). The findings are in the commit messages.
+- **`tests/run.sh`: 626 checks**, bash 5 here (also run with a BSD-style `awk` and with the temp folder behind a link). `tests/lint-skills.sh`, `shellcheck`, and `tests/package.sh` (real `skills` CLI) pass.
+- **Five independent reviews** during the build (steps 1–2, 3–4, 5–7, texts/docs with the round-4 fixes, then the whole of it once more). Each found real bugs; every finding is fixed with a regression test (sections "review round 3" to "review round 5", and the replay sections in `tests/run.sh`). The findings are in the commit messages.
+- **CI runs on every push to the branch**, macOS with bash 3.2 included. Look at it after each push (`gh api "repos/SoulEvill/meta-skill-loop/actions/runs?branch=<branch>"`): the macOS job failed for several pushes in this session before anyone looked. The causes were macOS-only: `/var` is a link (paths compared as written), and macOS `awk` stops on part of a UTF-8 character. `msl` now takes `$HOME` where it really is and handles text as bytes (`LC_ALL=C`).
 - **Real-agent test** (`tests/agent/run.sh claude-code`, run from a cloud session without a key: the `claude` CLI is logged in there): log, status, versions, no unasked logging, refine with approval, the change recorded with its reason, share draft, "undo that", and an update where a change has to be rewritten, shown, then applied. See the last run's result in "Not verified yet" if it is listed there.
 - **Walked by hand** with the real `skills` CLI and a real GitHub skill (`vercel-labs/agent-skills`): user-level install, first feedback, keep, a plain `npx skills update -g`, `msl update`, share, a project install of the same skill.
 
@@ -35,7 +36,7 @@ _Last updated: 2026-12-07. 0.4.0 is built on the branch `claude/exciting-feynman
 
 ## Not verified yet
 
-- **macOS / bash 3.2.** Not run in this session (CI does it on a pull request). New code avoids bash 4 and GNU-only flags; `[[:cntrl:]]` in `case` and `find -perm -044` are the newest constructs.
+- **macOS by hand.** CI runs the suite there with bash 3.2 (see above for its state); nobody has used 0.4 on a Mac in a real tool yet.
 - **Claude Code plugins on a real install.** The cache layout (`<cache>/<marketplace>/<plugin>/<version>/skills/<name>`), `installed_plugins.json` (`plugins["<plugin>@<marketplace>"][].installPath`) and the `.orphaned_at` marker come from documentation.
 - **Cursor and Codex** real runs (no keys here).
 - **`gh` flows in `references/share.md`**: the commands are checked for form, never posted for real. `gh repo fork` on a repository the user owns is untested.
@@ -51,7 +52,7 @@ _Last updated: 2026-12-07. 0.4.0 is built on the branch `claude/exciting-feynman
 
 ## Next steps
 
-1. **Open a pull request** for the branch when the user wants it (not asked yet), so CI runs on macOS. Then merge and tag `v0.4.0` (see `maintaining.md`; the release workflow checks the tag against `MSL_VERSION`).
+1. **Open a pull request** for the branch when the user wants it (not asked yet). Then merge and tag `v0.4.0` (see `maintaining.md`; the release workflow checks the tag against `MSL_VERSION`).
 2. The user tries it in Cursor: feedback, refine, undo, update, share.
 3. Verify the plugin layout on a machine with a real Claude Code plugin.
 4. Then, from design.md §8: evaluations from the record (through `hooks/version`), a team's pooled record, capture without being asked.

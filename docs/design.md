@@ -85,7 +85,7 @@ Hence:
 
 - The git dir sits in the workspace with its work tree pointing at the live folder, so the folder **is** the working tree of `mine`. Tools never see a `.git`, and an installer can overwrite files without destroying history.
 - Every commit on `mine` is a version (`v1`, `v2`, …). Each names the published version it is built on (a `Base:` line), so "what is my base" never depends on the shape of the history. That is what lets an update be undone, and redone, exactly.
-- Edits in the folder that aren't a version yet are *live edits*. Every `msl` call that sees them saves them, so nothing unversioned is lost.
+- Edits in the folder that aren't a version yet are *live edits*. `msl` saves them whenever it is about to act on the skill (status, feedback, refine, keep, discard, update), so nothing unversioned is lost; `msl restore` brings the last save back.
 - One `msl` command at a time for the whole workspace (a lock folder; a dead holder is taken over).
 
 ### A change is a first-class thing
@@ -124,7 +124,7 @@ Edits from before changes were recorded (0.3 workspaces, hand edits kept without
 |---|---|---|
 | `skills-cli` | the `skills` CLI: installed for the user, or for one project (`skills-lock.json`) | `msl update` runs `npx skills update` for it |
 | `git` | any git repository, named with `msl source <name> <url> --path <dir>` | `msl update` fetches it (a shallow clone; nothing else is needed) |
-| `plugin` | a Claude Code plugin | the plugin updates itself; msl follows the skill to the newest version folder |
+| `plugin` | a Claude Code plugin | the plugin updates itself; msl follows the skill to the version Claude Code has installed (else the highest version folder) |
 | `local` | you | never: every edit is yours |
 
 A plugin's folder is replaced on every plugin update and old ones are deleted, so msl keeps feedback and shares reports for plugin skills but won't keep changes inside them. A skill inside your own git repository is `local` on purpose: git owns that folder's history.

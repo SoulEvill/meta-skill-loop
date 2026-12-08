@@ -4,7 +4,7 @@ Offer the user's changes to a skill back to where it came from, report a problem
 
 ## Sending
 
-1. **See what there is.** Run `msl share <name>`. It names the source, lists the user's changes not offered yet (each with why it exists) and the open feedback not reported yet.
+1. **See what there is.** Run `msl share <name>`. It names the source, lists the user's changes not offered yet (each with why it exists) and the open feedback not reported yet. A change listed as on trial isn't ready to offer: once the user says it works, `msl confirm <name> <cN>`.
    - If it says the skill is the user's own with no source, or lives in their own git repository, tell them what it says and stop: there is nothing to send from here.
    - If it says a newer upstream is not in the user's version yet, update first (Update, in SKILL.md), so what is sent fits the author's current text.
 
