@@ -112,7 +112,7 @@ A merge treats "your version" as one blob, and prose merges badly. Replay uses t
 | already there | applies to nothing: the author's version has it | nobody; the change becomes *adopted* |
 | does not fit | the text it edited has changed | the agent rewrites it **from its recorded reason**, and the user reviews the result |
 
-When nothing had to be rewritten the update applies at once and is reported in a line. When something was, it waits for the user (`--apply`), and the live skill is untouched until then. Either way `msl undo` takes the whole update back.
+When every change carried over as it was, the update applies at once and is reported in a line. When one was rewritten, given up, or judged to be covered by the new text, it waits for the user (`--apply`), and the live skill is untouched until then. Either way `msl undo` takes the whole update back.
 
 A skill paragraph is one line, so two edits to the same paragraph always "don't fit". That is why the reason is stored with the change: rewriting from intent is the normal path, not the exception. One blind spot remains, and a merge has it too: a change that applies cleanly can duplicate a rule the author added elsewhere in other words.
 
@@ -169,7 +169,7 @@ This is the self-refining path, in three steps the user opts into. What msl cont
 - **Capture is explicit by default.** Feedback is logged when the user asks. Unasked offers were noise in testing; `msl auto` is the opt-in.
 - **Tracking is implicit.** Logging feedback on a skill starts tracking it. An "add" step the user had to remember was the most common first failure.
 - **Replay, not merge** (§5). The cost: a change must stay small and carry its reason. `msl keep` asks for `--why`, and edits kept without one still work as an unnamed block.
-- **Updates apply without asking when nothing was rewritten.** The agent still reports what happened, and `msl undo` takes it back. `--review` makes one wait anyway.
+- **Updates apply without asking when every change carried over as it was.** The agent still reports what happened, and `msl undo` takes it back. `--review` makes one wait anyway.
 - **Outcomes are computed, not stored.** A stored "this worked" goes stale; a count of complaints since doesn't.
 - **One skill, three reference files.** `SKILL.md` routes to `references/feedback.md`, `refine.md` and `share.md`.
 - **Bash, for now.** The commands, the files and the JSON are the contract, so a port would be invisible.

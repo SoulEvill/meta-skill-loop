@@ -252,7 +252,15 @@ records_json() {
     {
       sub(/\r$/, "")
       bl[++nb] = $0
-      if ($0 ~ /^(```|~~~)/) fence = !fence      # a heading inside a code block is text
+      # A heading inside a code block is text. A block opens with three or more ` or ~
+      # (up to three spaces before) and closes with as many, or more, of the same.
+      ft = $0; for (fn = 0; fn < 3 && substr(ft, 1, 1) == " "; fn++) ft = substr(ft, 2)
+      fch = substr(ft, 1, 1)
+      if (fch == "`" || fch == "~") {
+        fn = 0; while (substr(ft, fn + 1, 1) == fch) fn++
+        if (fn >= 3 && !fence) { fence = 1; fc = fch; fl = fn }
+        else if (fn >= 3 && fch == fc && fn >= fl && substr(ft, fn + 1) ~ /^[ \t]*$/) fence = 0
+      }
       if (!fence && $0 ~ /^## /) { endsec(); sec = seckey(substr($0, 4)); ns = 0 }
       else if (sec != "") sl[++ns] = $0
     }
@@ -312,8 +320,11 @@ EOF
 ws_id() { field "$MSL_HOME/workspace.yaml" id; }
 
 ensure_ws() {
-  local f
   [ -f "$MSL_HOME/workspace.yaml" ] || cmd_init >/dev/null
+  check_format
+}
+check_format() {
+  local f
   f="$(field "$MSL_HOME/workspace.yaml" format)"
   case "$f" in ''|*[!0-9]*) return 0 ;; esac
   [ "$f" -le "$MSL_FORMAT" ] || die "this workspace was written by a newer meta-skill-loop (format $f; this msl reads format $MSL_FORMAT). Update it: npx skills@latest update meta-skill-loop -g"
@@ -694,7 +705,7 @@ source_of() { # name -> "url (path)" for display
 # ------------------------------------------------------------ per-skill git ---
 
 g() {
-  git -c user.name="meta-skill-loop" -c user.email="msl@localhost" \
+  git --no-pager -c user.name="meta-skill-loop" -c user.email="msl@localhost" \
     -c core.autocrlf=false -c core.quotepath=false -c advice.detachedHead=false --git-dir="$GD" "$@"
 }
 
@@ -882,11 +893,12 @@ take_upstream() { # name subject
 
 version_failed() { die "git could not record the new version of $1 (see the error above); nothing was changed"; }
 
-# Record a folder's content as a new upstream version (no-op if already known).
+# Record a folder's content as a new upstream version (no-op if it is what the newest
+# one holds; an author may also go back to an older text, and that is new here).
 import_upstream() { # dir rev
   local t c rev="${2:-unknown}"
   t="$(tree_of_dir "$1")"
-  if upstream_trees | grep -x "$t" >/dev/null; then return 1; fi
+  if [ "$t" = "$(g rev-parse 'upstream^{tree}')" ]; then return 1; fi
   c="$(g commit-tree "$t" -p upstream -m "upstream: $rev" -m "Upstream-Rev: $rev")"
   g update-ref refs/heads/upstream "$c"
 }
@@ -1152,7 +1164,7 @@ end_change() { # name id status by: the change stops being part of your version
 }
 
 revive_change() { # name id: it is part of your version again
-  local f was
+  local f was id e
   f="$(change_file "$1" "$2")"
   was="$(field "$f" was)"
   set_field "$f" status "${was:-local}"
@@ -1160,6 +1172,11 @@ revive_change() { # name id: it is part of your version again
   set_field "$f" ended
   set_field "$f" adopted_in
   set_field "$f" folded_into
+  # What it fixed was reopened when it ended; with the change back, that is fixed again.
+  for id in $(change_fixes "$1" "$2" | tr '\n' ' '); do
+    e="$(feedback_file "$id" 2>/dev/null)" || continue
+    [ "$(field "$e" status)" != open ] || mark_applied "$id" "$(field "$f" version)"
+  done
 }
 
 # After a version that went back in history (undo, rollback): each change is active
@@ -1388,8 +1405,8 @@ check_trial() { # name
   # Renames are not paired up: a file that moves is one removed and one added.
   f="$(g diff --no-renames --name-status mine "$(live_tree)" | awk -F '\t' '$1 != "M" || $2 !~ /\.(md|markdown|txt)$/ { printf "%s ", $2 }')"
   [ -z "$f" ] || die "a trial may only reword text files that are already there; this one also adds, removes or changes: $f. Show the user the change instead; after they agree, keep it without --trial"
-  f="$(g diff --no-renames --summary mine "$(live_tree)" | grep 'mode change' || true)"
-  [ -z "$f" ] || die "a trial may only reword text; this one also changes what a file may do:$f. Show the user the change instead; after they agree, keep it without --trial"
+  f="$(g diff --no-renames --summary mine "$(live_tree)" | sed -n 's/^ *mode change [0-9]* => [0-9]* //p' | tr '\n' ' ' | sed 's/ $//')"
+  [ -z "$f" ] || die "a trial may only reword text; this one also changes whether a file can be run: $f. Show the user the change instead; after they agree, keep it without --trial"
   n="$(g diff --no-renames --numstat mine "$(live_tree)" | awk '{ n += $1 + $2 } END { print n + 0 }')"
   [ "$n" -le 30 ] || die "a trial is a small wording change (30 changed lines at most); this one changes $n. Show the user the change instead; after they agree, keep it without --trial"
 }
@@ -1550,7 +1567,7 @@ EOF
     return 0
   fi
   printf '\nNext\n'
-  [ -z "$mine" ] || printf '  A change as a patch for the source: msl share %s --patch <cN> (all of them at once: msl diff %s --upstream).\n' "$name" "$name"
+  [ -z "$mine" ] || printf '  A change as a patch for the source: msl share %s --patch <cN>%s.\n' "$name" "$([ -n "$trial" ] || printf ' (all of them at once: msl diff %s --upstream)' "$name")"
   [ -z "$open" ] || printf '  A report: write it from the entry (msl feedback list %s), without private details, ending with this line so the author can find such reports:\n    %s\n' "$name" "$(share_line "$name")"
   printf '  Show the user exactly what would be sent and where. Send it only once they agree.\n'
   printf '  Then record it: msl share %s --sent <url> [--changes c1,c2] [--feedback fb-…,fb-…]\n' "$name"
@@ -1589,6 +1606,7 @@ ensure_launcher() {
 # --------------------------------------------------------------- commands ---
 
 cmd_init() {
+  [ ! -f "$MSL_HOME/workspace.yaml" ] || check_format
   mkdir -p "$MSL_HOME/skills" "$MSL_HOME/sessions" "$MSL_HOME/bin"
   if [ ! -f "$MSL_HOME/workspace.yaml" ]; then
     printf 'format: %s\nid: %s\ncreated: %s\n' "$MSL_FORMAT" "$(new_ws_id)" "$(today)" > "$MSL_HOME/workspace.yaml"
@@ -2217,7 +2235,7 @@ EOF
         st=$?
         set -e
         if [ "$st" = 0 ]; then took="$change"
-        else printf '%s could not be taken back on its own: %s\nThe entry is logged. To go back to the version before it instead, ask the user first: msl rollback %s <vN> (msl history %s)\n' "$change" "$(sed 's/^msl: //' "$errf" | tr '\n' ' ')" "$name" "$name"; fi
+        else printf '%s could not be taken back on its own: %s.\nThe entry is logged. Tell the user, and ask before going back to an earlier version (msl history %s lists them).\n' "$change" "$(sed 's/^msl: //' "$errf" | tr '\n' ' ' | sed 's/ *$//')" "$name"; fi
         rm -f "$errf" ;;
       upstream) printf '%s is on trial and this complaint is about it. An installer replaced your version in the folder: run msl update %s, then msl undo %s %s\n' "$change" "$name" "$name" "$change" ;;
       *) printf '%s is on trial and this complaint is about it. Undo it once the live edits are kept or discarded: msl undo %s %s\n' "$change" "$name" "$change" ;;
@@ -2375,6 +2393,7 @@ cmd_keep() { # name -m summary [--why reason] [--fixes ids]
   fi
   v="$(commit_version "$name" "$msg")" || version_failed "$name"
   [ -z "$fixes" ] || mark_applied "$fixes" "$v"
+  for cid in $(printf '%s' "$fixes" | tr ',' ' '); do note_fix "$name" "$cid"; done
   cid="$(new_change "$name" "$msg" "$v" "$(g rev-parse mine)" "$why" "$([ "$trial" = 1 ] && echo trial || echo local)" "$fixes")"
   printf '%s kept for %s%s\n' "$v" "$name" "${fixes:+ (applied $fixes)}"
   printf 'recorded as change %s%s\n' "$cid" "$([ -n "$why" ] || printf ' (no reason given: add --why "<reason>" next time, so a later update can re-apply it)')"
@@ -2923,8 +2942,8 @@ update_one() {
 #   adopted    applying it changes nothing: the new upstream already has it
 #   conflict   the text around it moved: the replay stops there so the change can be
 #              rewritten from its reason (--continue), or given up (--skip)
-# Nothing rewritten: the result becomes the next version at once. Otherwise it waits
-# for review (--apply). Progress is kept in a small state file, so each step is one
+# Every change kept or adopted as it was: the result becomes the next version at once.
+# A change rewritten, given up or called covered is a judgment: it waits for review (--apply). Progress is kept in a small state file, so each step is one
 # msl call.
 
 # The line git ends a section it could not combine with: ">>>>>>> <commit>...". Only
@@ -3327,7 +3346,7 @@ EOF
 
 # "Make it better": everything needed to propose a change, in one call. Read-only.
 cmd_refine() { # name [--json]
-  local name="" json=0 state ver notes open f files=""
+  local name="" json=0 state ver notes open f files="" n k
   while [ $# -gt 0 ]; do
     case "$1" in --json) json=1 ;; -*) die "refine: unknown option $1" ;; *) name="$1" ;; esac
     shift
@@ -3393,7 +3412,14 @@ EOF
   if [ "$(meta_get "$name" kind)" = plugin ]; then
     printf 'This skill comes with the plugin %s: do not edit its folder (the plugin replaces it, and msl keeps no changes there).\n' "$(meta_get "$name" plugin)"
     printf 'Offer the user one of two ways: report the problem to its author (msl share %s), or change a copy of their own:\n' "$name"
-    printf '  cp -R "%s" ~/.claude/skills/%s, then msl add ~/.claude/skills/%s --as %s-mine, then msl refine %s-mine\n' "$PRIMARY" "$(skill_name "$name")" "$(skill_name "$name")" "$(skill_name "$name")" "$(skill_name "$name")"
+    n="$(skill_name "$name")"
+    if [ -e "$HOME/.claude/skills/$n" ]; then
+      k="$(key_for "$HOME/.claude/skills/$n")"
+      if [ -n "$k" ]; then printf '  their copy is ~/.claude/skills/%s, tracked as %s: msl refine %s\n' "$n" "$k" "$k"
+      else printf '  a folder is already at ~/.claude/skills/%s. If it is their copy: msl add ~/.claude/skills/%s --as %s-mine, then msl refine %s-mine\n' "$n" "$n" "$n" "$n"; fi
+    else
+      printf '  cp -R "%s" ~/.claude/skills/%s, then msl add ~/.claude/skills/%s --as %s-mine, then msl refine %s-mine\n' "$PRIMARY" "$n" "$n" "$n" "$n"
+    fi
     return 0
   fi
   printf 'Propose the smallest edit and show it to the user. After they approve: edit the files in the folder above,\n'

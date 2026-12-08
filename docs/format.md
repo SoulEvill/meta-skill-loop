@@ -12,7 +12,7 @@ The container is fixed (where things are stored, and in what form). What you do 
 2. **Write with `msl`.** `feedback add`, `problem add`, `keep`, `undo`, `update`, `share --sent`. They take the workspace lock, validate, and raise hook events.
 3. **Read the files.** Everything below. Write files directly only where this page says you may.
 
-Every JSON object starts with `"msl": "<version>", "format": 1`. Values are strings, except the few numbers, booleans and lists shown. Fields can be added in later versions: ignore the ones you don't know. `workspace.yaml` carries the same `format`; an `msl` that meets a greater one stops and asks to be updated, and a reader of the files should do the same.
+Every JSON object starts with `"msl": "<version>", "format": 1`. Values are strings, except the few numbers, booleans and lists shown. Text is passed through byte for byte: an entry that is not valid UTF-8 gives JSON that isn't either. Fields can be added in later versions: ignore the ones you don't know. `workspace.yaml` carries the same `format`; an `msl` that meets a greater one stops and asks to be updated, and a reader of the files should do the same.
 
 ## Layout
 
@@ -57,6 +57,8 @@ Plain `key: value` lines; `links:` is a list and comes last.
 ## Records: entries, changes, problems
 
 All three are Markdown files with a header of `key: value` lines between two `---` lines, then free text. In JSON each is an object with every header field as a string, plus `body` (the text) and `sections` (each `## Heading` in the text, keyed by the heading with A–Z in lowercase and `_` for spaces and punctuation (letters of other scripts are kept as written); the same heading twice is one section; a `## ` line inside a fenced code block is text, not a heading).
+
+One entry is on one change's `fixes` at a time: a later change kept with `--fixes` for the same entry takes it over. When a change that was undone comes back (an undo is undone), the entries it fixed are `applied` again.
 
 ### A feedback entry: `feedback/fb-<ws>-<n>.md`
 

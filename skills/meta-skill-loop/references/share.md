@@ -9,7 +9,7 @@ Offer the user's changes to a skill back to where it came from, report a problem
    - If it says a newer upstream is not in the user's version yet, update first (Update, in SKILL.md), so what is sent fits the author's current text.
 
 2. **Decide with the user what to send.**
-   - **A change:** `msl share <name> --patch <cN>` is that one change as a patch, with its reason. Send one change per pull request or issue, so the author can take one and leave another. (`msl diff <name> --upstream` is all of them at once.)
+   - **A change:** `msl share <name> --patch <cN>` is that one change as a patch, with its reason. Send one change per pull request or issue, so the author can take one and leave another. (`msl diff <name> --upstream` is all of them at once, a change on trial included.)
    - **A report:** a problem the user has not fixed themselves. Write it from the entry (`msl feedback list <name>`).
 
 3. **Find the route.** `<owner>/<repo>` comes from the source line.
