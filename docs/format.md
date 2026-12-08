@@ -12,7 +12,9 @@ The container is fixed (where things are stored, and in what form). What you do 
 2. **Write with `msl`.** `feedback add`, `problem add`, `keep`, `undo`, `update`, `share --sent`. They take the workspace lock, validate, and raise hook events.
 3. **Read the files.** Everything below. Write files directly only where this page says you may.
 
-Every JSON object starts with `"msl": "<version>", "format": 1`. Values are strings, except the few numbers, booleans and lists shown. Text is passed through byte for byte: an entry that is not valid UTF-8 gives JSON that isn't either. Fields can be added in later versions: ignore the ones you don't know. `workspace.yaml` carries the same `format`; an `msl` that meets a greater one stops and asks to be updated, and a reader of the files should do the same.
+Every JSON object starts with `"msl": "<version>", "format": 1`. Values are strings, except the few numbers, booleans and lists shown. Text is passed through as stored, not re-encoded: an entry that is not valid UTF-8 gives JSON that isn't either. (One-line values have control characters turned into spaces when they are written.)
+
+Exit status: `0` done; `1` refused or failed, with one `msl: …` line on standard error saying why; `2` a command that doesn't exist. Fields can be added in later versions: ignore the ones you don't know. `workspace.yaml` carries the same `format`; an `msl` that meets a greater one stops and asks to be updated, and a reader of the files should do the same.
 
 ## Layout
 
@@ -34,6 +36,8 @@ Every JSON object starts with `"msl": "<version>", "format": 1`. Values are stri
 ```
 
 Folders under your home are written as `~/…` in the files (`path`, `links`, `lock`, `session`). In JSON, `path` and `links` are whole paths; `session` stays as written.
+
+A workspace belongs to one home on one machine: its `id` numbers the entries. It can be moved or restored from a backup (paths are kept relative to the home). Used from two machines at once, both would give out the same ids: start the second one fresh instead.
 
 `<skill>` is the name msl knows the skill by: its own name, or the one given with `msl add <path> --as <name>` when two skills share a name. It is the `skill` in every file and JSON object.
 
@@ -146,15 +150,21 @@ Don't commit to these branches yourself. Use `msl keep`, `msl undo`, `msl update
 | take a change back | `msl undo <skill> [cN]` |
 | record what was sent to the author | `msl share <skill> --sent <url> [--changes ids] [--feedback ids]` |
 
-You may also write these files directly, while no `msl` command is running (the `lock/` folder is not there): a new entry file (with a fresh id from the same numbering), or a header field of your own on an existing record. Leave msl's own fields, the git dir, and an update in progress to `msl`.
+`--why` may be left out of `keep`, except with `--trial`; `--trial` is refused unless the skill's level is `try` (`msl auto`). `msl update <skill> --take-upstream` needs `--yes` when it would drop changes. `--field` is on `feedback add` only.
+
+You may also write these files directly: a new entry file (with a fresh id from the same numbering), or a header field of your own on an existing record. Hold the workspace lock while you do, the way `msl` does: `mkdir ~/.meta-skill-loop/lock && echo $$ > ~/.meta-skill-loop/lock/pid`, write, then remove the `lock` folder. If `mkdir` fails, a command is running: wait and try again. (`msl` takes over a lock whose process is gone.) Leave msl's own fields, the git dir, and an update in progress to `msl`.
+
+**Results of your own** (an evaluation's score for a version, a label, a link to a run) have two places. As a finding, log an entry: `msl feedback add <skill> -t … --tool <your tool> --field x_score=0.82`. As data, keep files of your own under `skills/<skill>/` in a folder whose name starts with `x_` (for example `x_eval/v3.json`): msl never reads, changes or deletes what is in there, except that `msl remove` moves the whole record and `--forget` deletes it.
+
+**States, in full.** A skill's `state`: `clean` (the folder holds your current version), `changed` (it holds edits that are not a version yet), `upstream` (an installer put a published version there that is not yours; yours is safe, and `msl update` takes it from there), `missing` (the folder is gone). A problem's `state` is `regressed` when it has an open entry logged at or after the version that first fixed one of its entries (`fixed_in`); closing an entry by hand without `--fixed-in` counts as fixed at the version then current.
 
 ## Hooks
 
-An executable `~/.meta-skill-loop/hooks/feedback` runs after an entry is logged, with the arguments `feedback <skill> <fb-id>`; `hooks/version` runs after a new version, with `version <skill> <vN>` (v1 included). They run after the command has finished and released the workspace, may call `msl`, and can't make a command fail. `msl` itself handles text as bytes (`LC_ALL=C`); a hook gets back the locale `msl` was started in. What a hook does through `msl` raises no further events: a version made by a hook does not run `hooks/version` again. This is where another loop plugs in: run an evaluation on every new version, mirror entries elsewhere, open a refinement when `ready` is not empty.
+An executable `~/.meta-skill-loop/hooks/feedback` runs after an entry is logged, with the arguments `feedback <skill> <fb-id>`; `hooks/version` runs after a new version, with `version <skill> <vN>` (v1 included). They run after the command has finished and released the workspace, may call `msl`, and can't make a command fail. They run in the foreground: the command returns when the hook does, and what the hook prints is shown with the command's output, so start long work in the background. `MSL_IN_HOOK=1` is set for the hook and inherited by what it starts; unset it in a process you leave running, or its `msl` calls raise no events either. There is no event for a status change, an undo of nothing, or a removal: read `--json` for those. `msl` itself handles text as bytes (`LC_ALL=C`); a hook gets back the locale `msl` was started in. What a hook does through `msl` raises no further events: a version made by a hook does not run `hooks/version` again. This is where another loop plugs in: run an evaluation on every new version, mirror entries elsewhere, open a refinement when `ready` is not empty.
 
 ## Leaving
 
-Nothing is tied to this tool. `msl remove <skill>` archives the record (in `archive/<skill>-<time>/`) and leaves the skill exactly as it is, your changes included. `msl remove <skill> --forget` deletes the record instead, with earlier archives of it and the conversation copies only its entries pointed to. The versions are a normal git repository, the rest is Markdown. A skill never needs meta-skill-loop to run.
+Nothing is tied to this tool. `msl remove <skill>` archives the record (in `archive/<skill>-<time>/`) and leaves the skill exactly as it is, your changes included. To go on with an archived record, move that folder back to `skills/<skill>/` while no command runs; `msl add` alone starts a new record at v1. `msl remove <skill> --forget` deletes the record instead, with earlier archives of it and the conversation copies only its entries pointed to. The versions are a normal git repository, the rest is Markdown. A skill never needs meta-skill-loop to run.
 
 ## Stability
 

@@ -5,7 +5,7 @@ Offer the user's changes to a skill back to where it came from, report a problem
 ## Sending
 
 1. **See what there is.** Run `msl share <name>`. It names the source, lists the user's changes not offered yet (each with why it exists) and the open feedback not reported yet. A change listed as on trial isn't ready to offer: once the user says it works, `msl confirm <name> <cN>`.
-   - If it says the skill is the user's own with no source, or lives in their own git repository, tell them what it says and stop: there is nothing to send from here.
+   - If it says the skill is the user's own with no source, or lives in their own git repository, tell them what it says and stop: there is nothing to send from here. In their own repository a change is an edit there, kept with `msl keep`; they commit and push it with git. No branch or pull request unless they ask for one.
    - If it says a newer upstream is not in the user's version yet, update first (Update, in SKILL.md), so what is sent fits the author's current text.
 
 2. **Decide with the user what to send.**
@@ -15,12 +15,12 @@ Offer the user's changes to a skill back to where it came from, report a problem
 3. **Find the route.** `<owner>/<repo>` comes from the source line.
    - **The user can push there** (`gh api repos/<owner>/<repo> --jq .permissions.push` prints `true`): it is their own skill, or their team's. Make a branch in that repository and open a pull request from it; no fork. A report is an issue there.
    - **They can't:** recommend an issue unless the user asked for a pull request. An issue needs no fork, and many authors prefer to make the change themselves. A pull request needs the GitHub CLI (`gh auth status` succeeds).
-   - **Not on GitHub:** give the user the patch or the report text, and the source URL.
+   - **Not on GitHub, or sent by hand** (a team chat, an email): give the user the report text, or the patch exactly as `msl` printed it. Never shorten or retype a patch: it has to apply.
 
 4. **Draft it, and show it.**
    - **Title:** the problem, in one line.
-   - **Body:** what went wrong, in your own words; for a change, why it helps and the patch in a `diff` block. If the patch has binary files (`GIT binary patch`), prefer a pull request, or have the user attach those files.
-   - End a report with the line `msl share` printed (`<!-- meta-skill-loop report · … -->`), so the author can find reports like it.
+   - **Body:** what went wrong, written as the user ("I found…", never "the user"), with an example that has nothing from their project in it; for a change, why it helps and the patch in a `diff` block. If the patch has binary files (`GIT binary patch`), prefer a pull request, or have the user attach those files.
+   - End a report with the line `msl share` printed (`<!-- meta-skill-loop report · … -->`), as it is and not in a code span, so the author can find reports like it.
    - Never paste feedback entries or conversation copies, and leave out anything private: names, paths, company or customer details. The repository may be public.
    - Show the exact title and body, and where it goes. Post only after the user approves them.
 
@@ -40,11 +40,13 @@ Offer the user's changes to a skill back to where it came from, report a problem
    ~/.meta-skill-loop/bin/msl share pr-review --sent https://github.com/acme/skills/issues/9 --feedback fb-k3x9a2-021
    ```
 
+   Sent by hand: say where in a few words instead of a link, `--sent "posted in the team chat" --changes c2`.
+
    The user's skill doesn't change. When the author takes a change, the next update drops the user's copy of it on its own.
 
 ## Receiving: "any reports on my skill?", "check the issues for pr-review"
 
-For a skill the user publishes, reports from others arrive as issues in its repository.
+For a skill the user publishes, reports from others arrive as issues in its repository, or are handed to the user directly (pasted, forwarded): log those the same way, with a few words on where it came from as `--from` when there is no link.
 
 1. List the open ones: `gh issue list --repo <owner>/<repo> --state open --search "meta-skill-loop report" --json number,title,url,body`. (Any issue the user points at works the same way.)
 2. For each one the user wants on the record, log it once, in your own summary of the problem:

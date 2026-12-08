@@ -96,7 +96,7 @@ if [ "$AGENT" = claude-code ]; then
   # Guard against the checks below passing vacuously: the greeting skill ran, and the
   # correction got an answer. (Session ids can't show that --continue joined the same
   # conversation: in a Claude Code cloud session every child run reports the parent's id.)
-  if grep -qF '!!!' <<<"$hello" && [ -n "$out" ]; then
+  if grep -qF '!!' <<<"$hello" && [ -n "$out" ]; then   # "?!!" counts: the skill's three marks after a question
     ok "the correction follows a greeting from the skill"; else bad "the correction follows a greeting from the skill" "$(last).jsonl"; fi
   after="$(find "$HOME/.meta-skill-loop/skills" -name 'fb-*.md' | wc -l | tr -d ' ')"
   if [ "$before" = "$after" ]; then ok "nothing logged"; else bad "nothing logged" "$(last)"; fi

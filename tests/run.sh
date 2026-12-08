@@ -1643,6 +1643,20 @@ has "and sees its own folder" "$(state_of linked-one)" "changed"
 HOME="$real"
 has "the original is not touched by it" "$(state_of linked-one)" "clean"
 
+# At "try", one plain complaint is enough for a trial; at "propose" it is not a pattern yet.
+skill "$HOME/.claude/skills/one-try" one-try "Use plenty of emoji."
+msl add one-try >/dev/null; msl auto one-try propose >/dev/null
+lacks "one plain complaint is no pattern at propose" "$(echo x | msl feedback add one-try -t "Too many emoji")" "worth refining now"
+msl auto one-try try >/dev/null
+out="$(echo x | msl feedback add one-try -t "Still too many emoji")"
+has "at try, a complaint just logged calls for a trial" "$out" "small fixes are to be tried here"
+has "and says how to keep it on trial" "$out" "--trial"
+
+# An entry closed by hand counts as fixed in the version in use, so an older open one is not "came back".
+echo x | msl feedback add one-try -t "Emoji in headings" --problem "$(msl problem add one-try -t "Emoji" --want "none" | sed 's/^\(p[0-9]*\).*/\1/')" >/dev/null
+of="$(msl feedback list one-try --json | sed 's/.*"id":"\(fb-[a-z0-9-]*\)"[^}]*"title":"Emoji in headings".*/\1/')"
+has "closing an entry by hand names the version in use" "$(msl feedback mark "$of" applied)" "(fixed in v1)"
+
 # A source named late. The copy was taken a while ago: msl finds the published text it is.
 ls="$HOME/latesrc"
 mkdir -p "$ls/skills/late" && git -C "$ls" init -q
@@ -1656,8 +1670,11 @@ out="$(msl source late "$ls" --path skills/late)"
 has "an old copy is recognised as an earlier published text" "$out" "Your copy is what it published at"
 has "and not as an edited one" "$out" "unchanged. It has published a newer version since"
 has "so it is behind, not up to date" "$(msl status late --json)" '"behind":true'
+echo x | msl feedback add late -t "Rule one is unclear" >/dev/null
 out="$(msl update late)"
 has "and the update brings the published text" "$out" "no changes of yours on record to carry over"
+has "it says how to see what the author changed" "$out" "What the author changed: msl diff late v2 v3"
+has "and that feedback from before may be settled now" "$out" "1 open feedback entry on late predates this version"
 has "into the folder" "$(cat "$HOME/.claude/skills/late/SKILL.md")" "Rule three."
 # The author takes the user's change as it is: the update has nothing left to carry.
 lbody "$HOME/.claude/skills/late" late "Rule three." "As a list."
@@ -1743,7 +1760,13 @@ check "remove leaves the skill untouched" test "$(cat "$HOME/.agents/skills/tmp-
 has "remove archives the data" "$(ls "$HOME/.meta-skill-loop/archive")" "tmp-skill"
 check "remove stops managing it" fails msl status tmp-skill
 check "remove keeps the conversation copies" test -n "$(copied cur-id.jsonl)"
-has "remove says how to delete instead" "$(msl add tmp-skill >/dev/null; msl remove tmp-skill)" "msl remove tmp-skill --forget"
+has "adding it again says an earlier record is archived" "$(msl add tmp-skill)" "an earlier record of tmp-skill is archived in"
+has "remove says how to delete instead" "$(msl remove tmp-skill)" "msl remove tmp-skill --forget"
+# An archived record put back by hand goes on where it stopped.
+arch="$(find "$HOME/.meta-skill-loop/archive" -maxdepth 1 -name 'tmp-skill-*' | LC_ALL=C sort | sed -n 1p)"
+mv "$arch" "$HOME/.meta-skill-loop/skills/tmp-skill"
+has "an archived record moved back is tracked again" "$(version_of tmp-skill)" "v1"
+msl remove tmp-skill >/dev/null
 # Forgetting deletes the record, earlier archives of it, and conversation copies only it used.
 skill "$HOME/.agents/skills/gone-skill" gone-skill
 msl add gone-skill >/dev/null

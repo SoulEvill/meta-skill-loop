@@ -151,7 +151,7 @@ Off by default, set per workspace or per skill with `msl auto`:
 | `propose` | the agent drafts the change and shows the diff |
 | `try` | a small wording fix is kept **on trial** and reported at once |
 
-"Worth refining" is computed from the record (a P0 or P1 entry, a problem with two open entries, a fix that didn't hold, three ungrouped entries) and is in the JSON as `ready`. A trial is narrow by construction: text files only, 30 changed lines at most, one per skill at a time, and it is undone automatically by the first complaint that names it. "It works" (`msl confirm`) makes it an ordinary change.
+"Worth refining" is computed from the record (a P0 or P1 entry, a problem with two open entries, a fix that didn't hold, three ungrouped entries) and is in the JSON as `ready`. At `try`, one complaint just logged is reason enough: the user asked for small fixes to be made, and a trial is cheap to take back. A trial is narrow by construction: text files only, 30 changed lines at most, one per skill at a time, and it is undone automatically by the first complaint that names it. "It works" (`msl confirm`) makes it an ordinary change.
 
 This is the self-refining path, in three steps the user opts into. What msl contributes is the evidence and the safety rails; the judgment stays replaceable (§3).
 

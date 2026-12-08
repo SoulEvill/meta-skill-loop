@@ -1399,6 +1399,11 @@ auto_note() { # name [a trial that was just taken back]
   level="$(auto_level "$1")"
   [ "$level" != off ] || return 0
   why="$(readiness "$1")"
+  # At "try" the user asked for small fixes to be made: one complaint is reason enough
+  # for a trial, which is cheap to take back. The other levels wait for a pattern.
+  if [ -z "$why" ] && [ "$level" = try ] && [ "$(count_open "$1")" != 0 ]; then
+    why="$(count_open "$1") open feedback, and small fixes are to be tried here (msl feedback list $1)"
+  fi
   [ -n "$why" ] || return 0
   # One trial at a time, and no second try right after one failed: ask first.
   if [ "$level" = try ]; then
@@ -2005,6 +2010,13 @@ EOF
   queue_hook version "$name" v1
 
   printf 'added %s (%s%s) as v1\n  %s\n%s' "$name" "$kind" "${url:+, from $(source_of "$name")}" "$(tilde "$PRIMARY")" "$notes"
+  # A record of this name was archived earlier (msl remove): this one starts afresh.
+  for p in "$MSL_HOME"/archive/"$name"-[0-9]*/; do
+    [ -f "$p/skill.yaml" ] && [ "$(field "$p/skill.yaml" name)" = "$name" ] || continue
+    printf 'note: an earlier record of %s is archived in %s. This is a new one, starting at v1. To go on with the old one instead: msl remove %s --forget, then move that folder to %s\n' \
+      "$name" "$(tilde "${p%/}")" "$name" "$(tilde "$(skill_dir "$name")")"
+    break
+  done
   [ "$kind" != plugin ] || printf 'note: it belongs to the plugin %s, which replaces this folder with each new version. Feedback and reports work as usual; msl keeps no changes there. To change the skill for yourself, copy the folder to ~/.claude/skills/%s and track the copy: msl add ~/.claude/skills/%s --as %s-mine\n' "$(printf '%s' "$plug" | cut -f1)" "$name" "$name" "$name"
   return 0
 }
@@ -2419,6 +2431,11 @@ feedback_mark() {
     [ "$status" = applied ] || die "--fixed-in only goes with applied"
     use_skill "$(field "$file" skill)"
     require_version "$v" "$(field "$file" skill)"
+  elif [ "$status" = applied ] && [ -z "$(field "$file" fixed_in)" ] && is_managed "$(field "$file" skill)"; then
+    # Closed by hand with no version named: fixed as of the version in use now. (With
+    # none on record, a later complaint could not be told from one made before the fix.)
+    use_skill "$(field "$file" skill)"
+    v="$(current_version)"
   fi
   set_field "$file" status "$status"
   if [ -n "$v" ]; then set_field "$file" fixed_in "$v"; note_fix "$(field "$file" skill)" "$id" "$v"
@@ -2778,6 +2795,14 @@ EOF
   printf '%s\n' "$n"
 }
 UPDATE_NET=0
+# After an update: feedback logged before it may be settled by the author's new text.
+settled_note() { # name version
+  local n
+  n="$(count_open "$1")"
+  [ "$n" != 0 ] || return 0
+  printf '%s open feedback entr%s on %s predate%s this version (msl feedback list %s). Where the new text settles one, close it: msl feedback mark <id> applied --fixed-in %s\n' \
+    "$n" "$([ "$n" = 1 ] && echo y || echo ies)" "$1" "$([ "$n" = 1 ] && echo s || true)" "$1" "$2"
+}
 # "Update my skills" covers the tracked ones: say so when there are others.
 untracked_note() {
   local n
@@ -3178,6 +3203,8 @@ update_one() {
     v="$(take_upstream "$name" "took upstream $rev${msg:+; $msg}")" || version_failed "$name"
     [ -z "$fixes" ] || mark_applied "$fixes" "$v"
     printf '%s: %s updated to upstream %s (no changes of yours on record to carry over)\n' "$v" "$name" "$rev"
+    printf 'What the author changed: msl diff %s %s %s\n' "$name" "$(version_at "$v^" 2>/dev/null || true)" "$v"
+    settled_note "$name" "$v"
     return 0
   fi
   check_ids "$fixes" "$name"
@@ -3190,6 +3217,7 @@ update_one() {
     done
     [ -z "$fixes" ] || mark_applied "$fixes" "$v"
     printf '%s: %s updated to upstream %s. The author'"'"'s version now has every change of yours, so none is carried separately any more.\n' "$v" "$name" "$rev"
+    settled_note "$name" "$v"
     return 0
   fi
   replay_start "$name" "$review" "$msg" "$fixes"
@@ -3522,6 +3550,7 @@ update_apply() { # name msg fixes
   drop_merge "$name"
   printf '%s: %s now runs upstream %s%s%s\n' "$v" "$name" "$rev" "$list" "${summary:+ ($summary)}"
   printf 'Read what the author changed against your own changes: msl diff %s %s %s. Undo this update: msl undo %s\n' "$name" "$prev" "$v" "$name"
+  settled_note "$name" "$v"
 }
 
 # The changes you have made to a skill, and how each went.

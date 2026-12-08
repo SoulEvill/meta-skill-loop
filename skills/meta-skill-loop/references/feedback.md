@@ -60,12 +60,12 @@ Capture one piece of feedback about a skill as an entry, then get back to what t
 
    If msl finds no skill by that name (a typo, or not installed), run `msl add` with no name and ask the user which one they meant.
 
-4. **Confirm and continue.** Report the entry id and the skill in one line ("Logged fb-k3x9a2-012 for pr-review."), plus "now tracking" if msl said so. If msl adds that the skill "is worth refining now", do what that note says. If the user also wants the current task redone the right way, do it now. The feedback is recorded either way.
+4. **Confirm and continue.** One line: "Logged for pr-review: buries the real bug under style nits." Add "now tracking" if msl said so, and, the first time in a conversation in Claude Code, that a copy of this conversation is saved with it on this machine. Give the entry id only if the user asks. If msl adds that the skill "is worth refining now", do what that note says. If the user also wants the current task redone the right way, do it now. The feedback is recorded either way.
 
 ## Notes
 
 - Log one entry per distinct problem. If the user gives several unrelated complaints, log several entries.
 - If the same problem was already logged (`msl feedback list <name>`), log it anyway, since the user asked and a repeat shows a pattern, and mention the earlier entry's id.
 - If writing is blocked (a sandbox, or a permission prompt the user declines), show the full `msl feedback add …` command so the user can run it.
-- Don't fix the skill here, even if the fix looks obvious, unless a note from msl says to (the user chose that with `msl auto`). Otherwise suggest "refine <skill>".
+- Don't fix the skill here, even if the fix looks obvious, unless a note from msl says to: the user chose that with `msl auto`, so then do it. Otherwise suggest "refine <skill>".
 - Log only what the user asked you to log, and don't suggest logging anything else.

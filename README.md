@@ -43,7 +43,9 @@ pr-review".
 - **Your skills stay where they are.** Nothing about what a skill does changes without
   your approval.
 - **Nothing leaves your machine unless you approve the exact text.** The record lives in
-  `~/.meta-skill-loop`. Feedback can include work details, so keep that folder private.
+  `~/.meta-skill-loop`. In Claude Code, each logged entry also keeps a copy of the
+  conversation it was logged in, so keep that folder private. "Delete what you know about
+  pr-review" removes a skill's record.
 - **Update your skills by asking** ("update my skills"), so your changes are kept. A plain
   `npx skills update -g` can put an author's version back in a skill's folder; your
   changes are safe, and asking puts them back.
