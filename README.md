@@ -42,10 +42,11 @@ pr-review".
 
 - **Your skills stay where they are.** Nothing about what a skill does changes without
   your approval.
-- **Everything stays on your machine**, in `~/.meta-skill-loop`. Feedback can include
-  work details, so keep that folder private.
+- **Nothing leaves your machine unless you approve the exact text.** The record lives in
+  `~/.meta-skill-loop`. Feedback can include work details, so keep that folder private.
 - **Update your skills by asking** ("update my skills"), so your changes are kept. A plain
-  `npx skills update -g` puts the authors' versions back until you do.
+  `npx skills update -g` can put an author's version back in a skill's folder; your
+  changes are safe, and asking puts them back.
 - **Update meta-skill-loop itself:** `npx skills@latest update meta-skill-loop -g`.
 - **Want more to happen on its own?** "Tell me when a skill needs work", or "just fix small
   things and tell me". Off unless you ask.
