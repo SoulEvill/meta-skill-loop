@@ -85,6 +85,7 @@ Hence:
 
 - The git dir sits in the workspace with its work tree pointing at the live folder, so the folder **is** the working tree of `mine`. Tools never see a `.git`, and an installer can overwrite files without destroying history.
 - Every commit on `mine` is a version (`v1`, `v2`, …). Each names the published version it is built on (a `Base:` line), so "what is my base" never depends on the shape of the history. That is what lets an update be undone, and redone, exactly.
+- A skill of your own that lives in a git repository of yours changes there: text committed in that repository (your commit, a pull) becomes the next version here on its own, named after the commit. Only text not committed yet is live edits. `msl` never commits in a repository of yours.
 - Edits in the folder that aren't a version yet are *live edits*. `msl` saves them whenever it is about to act on the skill (status, feedback, refine, keep, discard, update), so nothing unversioned is lost; `msl restore` brings the last save back.
 - One `msl` command at a time for the whole workspace (a lock folder; a dead holder is taken over).
 
@@ -161,7 +162,7 @@ This is the self-refining path, in three steps the user opts into. What msl cont
 - **Undo.** `msl undo <name>` takes back the latest version (a change or an update); `msl undo <name> cN` one earlier change; `msl rollback <name> vN` a whole version. Always a new version; the feedback the undone change fixed is open again.
 - **Update.** `msl update` for everything, or one skill. A skill with live edits is skipped and named. If an installer was run directly instead (`npx skills update -g`), the author's version is live until the next `msl update`, which puts the user's changes back; status says so.
 - **Share.** `references/share.md`: route by whether the user can push to the source; an issue by default, a pull request on request.
-- **Stop.** `msl remove <name>` archives the record. The skill is untouched.
+- **Stop.** `msl remove <name>` archives the record; `--forget` deletes it, with the conversation copies only it used. The skill is untouched.
 
 ## 7. Decisions and accepted limits
 

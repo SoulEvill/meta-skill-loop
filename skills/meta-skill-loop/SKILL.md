@@ -56,7 +56,7 @@ The result is always a new version, and the feedback the undone change had fixed
 - **It stopped at a change** ("does not fit the new text"): msl says why that change exists and which files in `~/.meta-skill-loop/skills/<name>/merge/` to edit. Rewrite the change there so the new text does what the change was for; don't just pick a side. Then `msl update <name> --continue`. If the new text already does it: `--covered`. If the user no longer wants the change: `--skip`, after asking.
 - **Ready for review** (a change was rewritten, called covered, or given up): show what the skill would become (`msl diff <name> --merge`) in plain words. After the user agrees: `msl update <name> --apply`. Not now: `--abort`. The live skill is untouched until then.
 - **Skipped, it has live edits:** deal with them (Status), then update that skill.
-- **Run it exactly as published instead:** `msl update <name> --take-upstream`, after asking: the user's changes are dropped (they stay in the history).
+- **Run it exactly as published instead:** `msl update <name> --take-upstream` lists the changes of theirs this drops. Ask, then add `--yes` (they stay in the history).
 - A skill copied by hand has no source to update from. If the user knows the repository it came from: `msl source <name> <git-url> --path <folder in it>`. From then on it updates like the others.
 
 ## Versions and changes: "what changed?", "show versions", "compare v2 and v4"
@@ -71,7 +71,7 @@ Off by default. `msl auto [<name>] notice|propose|try|off` sets it for every ski
 
 ## Stop tracking: "remove grill-me from meta-skill-loop"
 
-`msl remove <name>` archives its record. The skill itself is untouched.
+`msl remove <name>` archives its record; `msl remove <name> --forget` deletes it, with the conversations saved for it. The skill itself is untouched either way.
 
 ## Rules
 

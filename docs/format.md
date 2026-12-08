@@ -47,6 +47,7 @@ Plain `key: value` lines; `links:` is a list and comes last.
 | `installed_as` | the name it is installed under, when that differs |
 | `kind` | `local` (your own), `skills-cli` (installed by the `skills` CLI), `git` (a folder in a git repository, set with `msl source`), `plugin` (comes with a Claude Code plugin) |
 | `source_url`, `source_path`, `source_ref` | the repository it comes from, the folder in it, and a branch or tag if one was named |
+| `source_commit` | for `skills-cli` skills: the commit it was installed from when it was first tracked, if the installer wrote one down. The first update compares the folder with it, so an edit made before tracking counts as the user's |
 | `lock` | for `skills-cli` skills installed in a project: that project's `skills-lock.json`. Absent: the user's own lock, `~/.agents/.skill-lock.json` |
 | `plugin`, `plugin_path` | for `plugin` skills: `<marketplace>/<plugin>`, and the folder inside a plugin version. msl reads a plugin's folder and never writes there |
 | `path` | the one real folder the skill is loaded from |
@@ -108,12 +109,14 @@ JSON adds `state`: `open`, `fixed`, `regressed` (open again after a fix), `decli
 
 ## Versions: the git dir
 
-`skills/<skill>/git` is an ordinary git directory whose work tree is the skill's folder. Read it with any git: `git --git-dir ~/.meta-skill-loop/skills/<skill>/git log mine` (or `msl git <skill> …`).
+`skills/<skill>/git` is an ordinary git directory whose work tree is the skill's folder. `msl` keeps that setting in step with `path` in `skill.yaml`, so a workspace copied to another home, or a skill folder that moved (`msl add <its new folder> --as <skill>`), keeps its record. Read it with any git: `git --git-dir ~/.meta-skill-loop/skills/<skill>/git log mine` (or `msl git <skill> …`).
 
 - **`mine`**: what the tools load. Every commit is a version, tagged `v1`, `v2`, …; the subject is `vN: <what changed>`.
 - **`upstream`**: the published versions, for skills that have a source. Each commit has a line `Upstream-Rev: <revision>` in its message.
 - A version's message has a line `Base: <commit on upstream>`: the published version it is built on. Versions from before 0.4 lack it, and so does the `v1` of a skill that had a source when it was first tracked; for them it is the last upstream commit in their history. A version that took an update has `upstream` as its second parent and an `Upstream-Rev:` line.
-- `refs/msl/changes/c<n>` points at each change's current commit (the `commit` in its record). `refs/msl/kept/…` are msl's own, like the `commit.<revision>` lines.
+- `refs/msl/changes/c<n>` points at each change's current commit (the `commit` in its record). `refs/msl/kept/…` and `refs/msl/base/…` are msl's own, like the `commit.<revision>` lines.
+- A `Base:` is normally a commit on `upstream`. Two cases name a published text found later: a source given to a hand copy (`msl source` looks the copy up in the source's history and makes that the first `upstream` commit), and a `skills-cli` skill that was edited before it was tracked (`refs/msl/base/installed`: what the installer wrote).
+- A `local` skill whose folder is in a git repository of the user's gets a version whenever that repository has new committed text for it (`vN: from its repository (<commit>: <subject>)`). Text not committed there yet is live edits.
 
 Your version is always "the base, plus the changes whose status is local, trial or offered, in order". `msl update` relies on that: it applies those commits to the new published version one by one.
 
@@ -151,7 +154,7 @@ An executable `~/.meta-skill-loop/hooks/feedback` runs after an entry is logged,
 
 ## Leaving
 
-Nothing is tied to this tool. `msl remove <skill>` archives the record and leaves the skill exactly as it is, your changes included. The versions are a normal git repository, the rest is Markdown. A skill never needs meta-skill-loop to run.
+Nothing is tied to this tool. `msl remove <skill>` archives the record (in `archive/<skill>-<time>/`) and leaves the skill exactly as it is, your changes included. `msl remove <skill> --forget` deletes the record instead, with earlier archives of it and the conversation copies only its entries pointed to. The versions are a normal git repository, the rest is Markdown. A skill never needs meta-skill-loop to run.
 
 ## Stability
 
