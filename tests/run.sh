@@ -347,7 +347,7 @@ check "the version that made it" grep -q '^version: v2$' "$cf"
 check "and the reason, as its body" grep -q '^Reviews buried real bugs under style nits.$' "$cf"
 has "the problem is now fixed" "$(msl problem list rev)" "[fixed: 0 open, 2 fixed, 0 declined]"
 has "changes lists it as held" "$(msl changes rev)" "c1    v2     local     Correctness first (no complaint since)"
-has "one change in full shows its reason and what it fixed" "$(msl changes rev c1)" "# feedback it fixed: $r1 $r2"
+has "one change in full shows its reason and what it fixed" "$(msl changes rev c1)" "# feedback it fixed: \"Nits first\" ($r1), \"Nits again\" ($r2)"
 r3="$(echo "still nits" | msl feedback add rev -t "Still nits" --problem p1 | awk 'NR == 1 { print $1 }')"
 has "the same complaint after the fix is a regression" "$(msl problem list rev)" "[regressed: 1 open, 2 fixed, 0 declined]"
 has "and counts against the change that fixed it" "$(msl changes rev)" "1 open complaint(s) since"
@@ -1802,6 +1802,58 @@ if command -v node >/dev/null 2>&1; then
   check "a file the installer left out is not taken for a deletion" test ! -f "$HOME/.agents/skills/pre/README.md"
   cp "$HOME/lock.kept" "$HOME/.agents/.skill-lock.json"
 fi
+
+echo "where every entry stands"
+# Several complaints, some fixed by changes, then an update the author's version
+# takes one change in and collides with another: one place says where each stands.
+ws="$HOME/wheresrc"
+mkdir -p "$ws/skills/where" && git -C "$ws" init -q
+wbody() { printf -- '---\nname: %s\ndescription: test skill %s\n---\n\n# %s\n\n## Order\n\n%s\n\n## Tone\n\n%s\n\n## Output\n\n%s\n' "$2" "$2" "$2" "$3" "$4" "$5" > "$1/SKILL.md"; }
+wbody "$ws/skills/where" where "Any order." "Be blunt." "Plain."; gc -C "$ws" add -A; gc -C "$ws" commit -qm one
+wd="$HOME/.claude/skills/where"
+mkdir -p "$wd"; wbody "$wd" where "Any order." "Be blunt." "Plain."
+msl add where >/dev/null; msl source where "$ws" --path skills/where >/dev/null
+wfb() { echo "detail" | msl feedback add where -t "$1" | awk 'NR == 1 { print $1 }'; }
+lacks "a skill without entries has no overview" "$(msl status where)" "Feedback on where"
+w1="$(wfb "Nits bury the bug")"; w2="$(wfb "Too harsh")"; w3="$(wfb "Hard to scan")"; w4="$(wfb "Slow on big ones")"; w5="$(wfb "Wants emoji")"
+wbody "$wd" where "Bugs first." "Be blunt." "Plain."; msl keep where -m "Bugs first" --why "nits buried it" --fixes "$w1" >/dev/null
+wbody "$wd" where "Bugs first." "Be kind." "Plain."; msl keep where -m "Kinder" --why "too harsh" --fixes "$w2" >/dev/null
+wbody "$wd" where "Bugs first." "Be kind." "A table."; msl keep where -m "Table" --why "hard to scan" --fixes "$w3" >/dev/null
+msl feedback mark "$w5" declined >/dev/null
+out="$(msl status where)"
+has "status of one skill counts its entries" "$out" "Feedback on where: 5 logged. 3 fixed, 1 open, 1 declined."
+has "a fixed entry names the change that fixed it" "$out" "$w1  Nits bury the bug: fixed by \"Bugs first\" (c1) in v"
+has "an open one says since when" "$out" "$w4  Slow on big ones: open since $(date -u +%Y-%m-%d) (v"
+has "a declined one is listed" "$out" "$w5  Wants emoji"
+lacks "the table of all skills stays a table" "$(msl status)" "Feedback on where"
+has "status --json counts them too" "$(msl status where --json)" '"open":1,"fixed":3,"declined":1'
+wbody "$ws/skills/where" where "Bugs first." "Be formal and thorough." "Plain."; gc -C "$ws" commit -qam two
+out="$(msl update where)"
+has "a change that does not fit says what it fixed" "$out" "It fixed: \"Too harsh\" ($w2). Giving it up (--skip) opens that again."
+msl update where --skip >/dev/null
+out="$(msl update where --apply)"
+has "giving it up names what is open again" "$out" "reopened $w2 (\"Too harsh\")"
+has "and points at the whole picture" "$out" "What it fixed is open again (the whole picture: msl status where)."
+has "what was open before may be settled by the new text" "$out" "1 other open feedback entry on where predates this version"
+out="$(msl status where)"
+has "the counts follow the update" "$out" "Feedback on where: 5 logged. 2 fixed, 2 open, 1 declined."
+has "a reopened entry says which change is gone" "$out" "$w2  Too harsh: open again. \"Kinder\" (c2) fixed it; that change was given up when v6 took the author's new version"
+has "a fix the author took stays fixed, and says so" "$out" "(c1) in v3; the author's version has it now"
+has "a kept change still holds its fix" "$out" "$w3  Hard to scan: fixed by \"Table\" (c3) in v"
+has "the change in full still names what it fixed" "$(msl changes where c2)" "# feedback it fixed: \"Too harsh\" ($w2)"
+msl undo where >/dev/null
+has "undoing the update fixes it again" "$(msl status where)" "Feedback on where: 5 logged. 3 fixed, 1 open, 1 declined."
+msl undo where c2 >/dev/null
+has "a change undone by hand says that instead" "$(msl status where)" "$w2  Too harsh: open again. \"Kinder\" (c2) fixed it; that change was undone in v8"
+msl undo where >/dev/null
+# A long record: every open entry, the latest fixes.
+wids=""
+for i in 1 2 3 4 5 6 7 8 9; do wids="$wids${wids:+,}$(wfb "Old complaint $i")"; done
+echo "More." >> "$wd/SKILL.md"; msl keep where -m "More" --why "many asked" --fixes "$wids" >/dev/null
+out="$(msl status where)"
+has "a long list of fixes shows the latest" "$out" "Fixed: (the latest 10; all of them: msl feedback list where --all)"
+lacks "and leaves the oldest out" "$out" "Nits bury the bug"
+has "while every open entry is shown" "$out" "$w4  Slow on big ones"
 
 echo "remove"
 skill "$HOME/.agents/skills/tmp-skill" tmp-skill

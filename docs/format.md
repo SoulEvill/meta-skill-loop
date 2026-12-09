@@ -105,6 +105,8 @@ Lines named `commit.<revision>` are msl's bookkeeping for going back across upda
 
 `status` is what msl stores; JSON adds what it works out from the rest of the record, and that is the one to read for "how did it go": `outcome` is `held` (no complaint since), `regressed` (an open entry names it, or reopens a problem it fixed), `trial`, `undone`, `adopted` or `folded`; `outcome_detail` is a sentence. An entry that names a change and also sits in a problem that change fixed counts once.
 
+**Where an entry stands** is read from both records, never stored a second time: an `applied` entry was fixed by the change whose `fixes` names it (and still is, if that change is `adopted`: the published version has the fix). A change that ends (`undone` by hand, or given up at an update) reopens what it fixed and keeps its list, so an `open` entry on the list of an `undone` change is one whose fix was there and is gone. `msl status <skill>` prints exactly this, one line per entry.
+
 ### A problem: `problems/p<n>.md`
 
 A named group of entries: one complaint seen more than once. The text is the behavior wanted instead. Fields: `id`, `skill`, `title`, `at`. Which entries belong to it is on the entries (`problem: p1`), never stored twice.
@@ -130,7 +132,7 @@ Don't commit to these branches yourself. Use `msl keep`, `msl undo`, `msl update
 
 | Command | Object |
 |---|---|
-| `msl status [skill] --json` | `skills`: a list of `skill`, `installed_as`, `kind`, `version`, `live_edits` (bool), `state` (`clean`, `changed`, `upstream`, `missing`), `open` (number), `path`, `links` (list), `source_url`, `source_path`, `base`, `behind` (bool: a newer published version is recorded and not taken), `update_pending` (bool), `update_stopped_at` (a change id, or `rest` for edits never recorded as a change; empty when not stopped), `auto`, `ready` (list of reasons it is worth refining now) |
+| `msl status [skill] --json` | `skills`: a list of `skill`, `installed_as`, `kind`, `version`, `live_edits` (bool), `state` (`clean`, `changed`, `upstream`, `missing`), `open`, `fixed`, `declined` (numbers of entries), `path`, `links` (list), `source_url`, `source_path`, `base`, `behind` (bool: a newer published version is recorded and not taken), `update_pending` (bool), `update_stopped_at` (a change id, or `rest` for edits never recorded as a change; empty when not stopped), `auto`, `ready` (list of reasons it is worth refining now) |
 | `msl refine <skill> --json` | `skill`, `version`, `state`, `behind`, `update_pending`, `update_stopped_at`, `path`, `auto`, `ready`, and the lists `feedback` (open entries), `problems`, `changes` |
 | `msl feedback list [skill] [--all] --json` | `feedback`: entries (open ones, or all) |
 | `msl changes <skill> --json` | `skill`, `changes` |

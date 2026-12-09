@@ -1072,6 +1072,10 @@ EOF
   echo "$n"
 }
 
+count_status() { # name applied|declined
+  entries_tsv "$1" | awk -F '\t' -v st="$2" '$2 == st { n++ } END { print n + 0 }'
+}
+
 # Ids of the entries applied in any of the given versions.
 fixed_in() { # name versions...
   local name="$1" f v
@@ -1102,8 +1106,97 @@ reopen() { # ids...
     f="$(feedback_file "$id")"
     set_field "$f" status open
     set_field "$f" fixed_in
-    printf 'reopened %s\n' "$id"
+    printf 'reopened %s ("%s")\n' "$id" "$(field "$f" title)"
   done
+}
+
+# Where every entry of a skill stands, one line each: what is open (and why, when a
+# fix was there and is gone), what is fixed and by which change, what was declined.
+# Worked out from the entries and the changes each time; nothing here is stored.
+feedback_overview() { # name
+  local d f n="$1" ups
+  d="$(skill_dir "$1")"
+  # The versions that took a new text from the author: a change that ended there was given up at an update.
+  ups="$(g for-each-ref refs/tags --format='%1e%(refname:short)%0a%(contents:body)' 2>/dev/null | awk '
+    BEGIN { RS = "\036" }
+    NF { n = split($0, l, "\n"); for (i = 2; i <= n; i++) if (l[i] ~ /^Upstream-Rev: /) { printf " %s", l[1]; break } }
+    END { print " " }')"
+  set --
+  for f in "$d"/changes/c*.md "$d"/feedback/fb-*.md; do
+    if [ -f "$f" ]; then set -- "$@" "$f"; fi
+  done
+  [ $# -gt 0 ] || return 0
+  awk -v name="$n" -v ups="$ups" '
+    function num(c) { return substr(c, 2) + 0 }
+    function flush(   i, n, a) {
+      if (!seen) return
+      if (kind == "c") {
+        ct[id] = ti; cs[id] = st; cv[id] = ver; ce[id] = en
+        if (!(ver in atver)) atver[ver] = id
+        n = split(fx, a, ",")
+        for (i = 1; i <= n; i++) {
+          if (a[i] == "" || a[i] == "none") continue
+          if (st == "undone") { if (!(a[i] in gone) || num(id) > num(gone[a[i]])) gone[a[i]] = id }
+          else if (!(a[i] in by) || num(id) > num(by[a[i]])) by[a[i]] = id
+        }
+      } else if (id != "") {
+        order[++ne] = id; et[id] = ti; es[id] = st; ev[id] = ver; ef[id] = fi; eat[id] = substr(at, 1, 10); efrom[id] = from; ech[id] = ch
+      }
+    }
+    FNR == 1 { flush(); seen = 1; fm = ($0 == "---"); kind = (FILENAME ~ /\/changes\/c[0-9]+\.md$/) ? "c" : "f"; id = ti = st = ver = en = fx = fi = at = from = ch = ""; next }
+    fm && $0 == "---" { fm = 0; next }
+    fm && /^id: / { id = substr($0, 5) }
+    fm && /^title: / { ti = substr($0, 8) }
+    fm && /^status: / { st = substr($0, 9) }
+    fm && /^version: / { ver = substr($0, 10); sub(/\+edits$/, "", ver) }
+    fm && /^ended: / { en = substr($0, 8) }
+    fm && /^fixes: / { fx = substr($0, 8) }
+    fm && /^fixed_in: / { fi = substr($0, 11) }
+    fm && /^at: / { at = substr($0, 5) }
+    fm && /^from: / { from = substr($0, 7) }
+    fm && /^change: / { ch = substr($0, 9) }
+    function change(c) { return "\"" ct[c] "\" (" c ")" }
+    function line(e,   c, s) {
+      s = "  " e "  " et[e] (efrom[e] != "" ? " (from " efrom[e] ")" : "")
+      if (es[e] != "open" && es[e] != "applied") return s
+      s = s ": "
+      if (es[e] == "open") {
+        if (e in gone) { c = gone[e]; s = s "open again. " change(c) " fixed it; that change was " (ce[c] == "" ? "undone" : index(ups, " " ce[c] " ") ? "given up when " ce[c] " took the author'"'"'s new version" : "undone in " ce[c]) }
+        else s = s "open since " eat[e] (ev[e] != "" ? " (" ev[e] ")" : "")
+        if (ech[e] != "" && (ech[e] in ct)) s = s "; it is about " change(ech[e])
+      } else if (es[e] == "applied") {
+        c = ""
+        if (e in by) c = by[e]; else if (ef[e] != "" && (ef[e] in atver) && cs[atver[ef[e]]] != "undone") c = atver[ef[e]]
+        if (c != "") s = s "fixed by " change(c) (ef[e] != "" ? " in " ef[e] : "") (cs[c] == "adopted" ? "; the author'"'"'s version has it now" : "")
+        else s = s "fixed" (ef[e] != "" ? " in " ef[e] : "")
+      }
+      return s
+    }
+    function group(st, head, max,   i, shown, skip) {
+      skip = (max && cnt[st] > max) ? cnt[st] - max : 0
+      for (i = 1; i <= ne; i++) if (es[order[i]] == st) {
+        if (!shown) { print head (skip ? " (the latest " max "; all of them: msl feedback list " name " --all)" : ""); shown = 1 }
+        if (skip > 0) { skip--; continue }
+        print line(order[i])
+      }
+    }
+    END {
+      flush()
+      if (!ne) exit
+      for (i = 1; i <= ne; i++) cnt[es[order[i]]]++
+      printf "\nFeedback on %s: %d logged. %d fixed, %d open, %d declined.\n", name, ne, cnt["applied"], cnt["open"], cnt["declined"]
+      group("open", "Open:", 0); group("applied", "Fixed:", 10); group("declined", "Declined:", 10)
+    }' "$@"
+}
+
+# What a change fixed, as the titles a person knows the entries by.
+fixed_titles() { # name id
+  local id f out=""
+  for id in $(change_fixes "$1" "$2" | tr '\n' ' '); do
+    f="$(feedback_file "$id" 2>/dev/null)" || continue
+    out="$out${out:+, }\"$(field "$f" title)\" ($id)"
+  done
+  printf '%s\n' "$out"
 }
 
 # The conversation the feedback came from, only when the tool says which one it is
@@ -2251,6 +2344,7 @@ cmd_status() {
   [ "$rows" -gt 0 ] || printf '(no tracked skills yet: "msl add" lists the installed ones)\n'
   notes="$(printf '%s' "$notes" | grep -v '^$' || true)"
   [ -z "$notes" ] || printf '\n%s\n' "$notes"
+  [ $# -eq 0 ] || feedback_overview "$1"
   if [ $# -eq 0 ]; then
     unmanaged="$(untracked_count)"
     [ "$unmanaged" = 0 ] || printf '\n%s installed skill folder(s) not tracked yet: msl add\n' "$unmanaged"
@@ -2268,12 +2362,12 @@ status_json() { # [name]
     state="$(skill_state "$name")"
     edits=0; [ "$state" != changed ] || { autosave; edits=1; }
     ver="$(current_version)"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$(skill_name "$name")" "$(meta_get "$name" kind)" \
-      "$ver" "$edits" "$state" "$(count_open "$name")" "$PRIMARY" "$(meta_links "$name" | tr '\n' '\037')" \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$(skill_name "$name")" "$(meta_get "$name" kind)" \
+      "$ver" "$edits" "$state" "$(count_open "$name")" "$(count_status "$name" applied)" "$(count_status "$name" declined)" "$PRIMARY" "$(meta_links "$name" | tr '\n' '\037')" \
       "$(meta_get "$name" source_url)" "$(meta_get "$name" source_path)" "$(if has_upstream; then base_rev; fi)" \
       "$(if has_upstream && ! upstream_taken; then echo 1; else echo 0; fi)" \
       "$(if replay_waiting "$name"; then echo 1; else echo 0; fi)" "$(rs_get "$name" current)" "$(auto_level "$name")" "$(readiness "$name" | tr '\n' '\037')"
-  done | tsv_json skill installed_as kind version live_edits:b state open:n path links:l source_url source_path base behind:b update_pending:b update_stopped_at auto ready:l
+  done | tsv_json skill installed_as kind version live_edits:b state open:n fixed:n declined:n path links:l source_url source_path base behind:b update_pending:b update_stopped_at auto ready:l
   printf '}\n'
 }
 
@@ -2861,12 +2955,12 @@ EOF
 }
 UPDATE_NET=0
 # After an update: feedback logged before it may be settled by the author's new text.
-settled_note() { # name version
+settled_note() { # name version [entries this update just reopened]
   local n
-  n="$(count_open "$1")"
-  [ "$n" != 0 ] || return 0
-  printf '%s open feedback entr%s on %s predate%s this version (msl feedback list %s). Where the new text settles one, close it: msl feedback mark <id> applied --fixed-in %s\n' \
-    "$n" "$([ "$n" = 1 ] && echo y || echo ies)" "$1" "$([ "$n" = 1 ] && echo s || true)" "$1" "$2"
+  n=$(($(count_open "$1") - ${3:-0}))
+  [ "$n" -gt 0 ] || return 0
+  printf '%s %sopen feedback entr%s on %s predate%s this version (msl feedback list %s). Where the new text settles one, close it: msl feedback mark <id> applied --fixed-in %s\n' \
+    "$n" "$([ "${3:-0}" = 0 ] || echo 'other ')" "$([ "$n" = 1 ] && echo y || echo ies)" "$1" "$([ "$n" = 1 ] && echo s || true)" "$1" "$2"
 }
 # "Update my skills" covers the tracked ones: say so when there are others.
 untracked_note() {
@@ -3442,6 +3536,8 @@ replay_run() { # name
     if [ "$id" != rest ]; then
       why="$(first_line "$(change_file "$name" "$id")")"
       printf 'Why it exists: %s (in full: msl changes %s %s)\n' "${why:-no reason was recorded; its title and the feedback it fixed say what it was for}" "$name" "$id"
+      why="$(fixed_titles "$name" "$id")"
+      [ -z "$why" ] || printf 'It fixed: %s. Giving it up (--skip) opens that again.\n' "$why"
     elif [ -n "$(rs_get "$name" folded)" ]; then
       printf 'It carries these changes of yours as one block (their records no longer add up to your version):\n'
       for fid in $(rs_get "$name" folded); do
@@ -3543,7 +3639,7 @@ removed_at_review() { # name wt reviewed-commit ids
 
 # The replayed result becomes the next version.
 update_apply() { # name msg fixes
-  local name="$1" msg="$2" fixes="$3" wt rev v c id prev extra f summary="" list old block="" kept rewritten skipped out result
+  local name="$1" msg="$2" fixes="$3" wt rev v c id prev extra f summary="" list old block="" kept rewritten skipped out result was_open reopened=0
   wt="$(merge_dir "$name")"
   replay_waiting "$name" || die "no update is waiting for $name"
   [ -z "$(rs_get "$name" todo)" ] || die "the update of $name is not finished. $(replay_where "$name")"
@@ -3596,6 +3692,7 @@ update_apply() { # name msg fixes
     end_change "$name" "$id" adopted "$v"
     set_field "$(change_file "$name" "$id")" adopted_in "$rev"
   done
+  was_open="$(count_open "$name")"
   for id in $skipped; do [ "$id" = rest ] || give_up_change "$name" "$id" "$v"; done
   # Changes that were carried as one block share the block's fate.
   for id in $(rs_get "$name" folded); do
@@ -3613,6 +3710,7 @@ update_apply() { # name msg fixes
     id="$(new_change "$name" "${msg:-Adjusted while taking upstream $rev}" "$v" "$extra" "An edit made while reviewing the update." local "${fixes:-none}")"
     g update-ref "refs/msl/changes/$id" "$extra"
   fi
+  reopened=$(($(count_open "$name") - was_open))
   [ -z "$fixes" ] || mark_applied "$fixes" "$v"
   list="$kept";      [ -z "$list" ] || summary="$summary kept $(printf '%s' "$list" | sed 's/ /, /g');"
   list="$rewritten"; [ -z "$list" ] || summary="$summary rewrote $(printf '%s' "$list" | sed 's/ /, /g');"
@@ -3623,7 +3721,8 @@ update_apply() { # name msg fixes
   drop_merge "$name"
   printf '%s: %s now runs upstream %s%s%s\n' "$v" "$name" "$rev" "$list" "${summary:+ ($summary)}"
   printf 'Read what the author changed against your own changes: msl diff %s %s %s. Undo this update: msl undo %s\n' "$name" "$prev" "$v" "$name"
-  [ -n "$skipped" ] || settled_note "$name" "$v"   # a change given up just reopened what it fixed
+  [ "$reopened" = 0 ] || printf 'What it fixed is open again (the whole picture: msl status %s).\n' "$name"
+  settled_note "$name" "$v" "$reopened"
 }
 
 # The changes you have made to a skill, and how each went.
@@ -3646,7 +3745,7 @@ cmd_changes() { # name [cN] [--json]
     fi
     cat "$f"
     printf '\n# how it went: %s\n' "$(change_outcomes "$name" | awk -F '\t' -v id="$one" '$1 == id { print $3 }')"
-    printf '# feedback it fixed: %s\n' "$(fixed_in "$name" "$(field "$f" version)" | tr '\n' ' ')"
+    printf '# feedback it fixed: %s\n' "$(fixed_titles "$name" "$one")"
     printf '# the edit itself: msl git %s show %s\n' "$name" "$(field "$f" commit)"
     return 0
   fi
@@ -3847,7 +3946,8 @@ The loop
   msl undo <name> [cN|vN]            undo the latest change, an earlier one, or the last update
   msl update [<name>] [--check] [--review]     take new upstream versions; your changes are replayed
   msl share <name>                   what could go back to the author; --patch cN; --sent <url> …
-  msl status [name]                  tracked skills, versions, open feedback, what needs attention
+  msl status [name]                  tracked skills, versions, open feedback, what needs attention;
+                                     with a name, also where each of its entries stands
 
 The record
   msl changes <name> [cN]            your changes, why each was made, how each went

@@ -55,7 +55,8 @@ A complaint that doesn't say what to change ("it's too slow", "the reviews are u
 
 Run `msl status` and summarize it in a few lines: which skills have open feedback, and anything that needs doing (`v3*` in the table means live edits on top of v3). Every note under the table names the command that deals with it: offer it, and run it when the user agrees.
 - **Live edits** (`changed`): show `msl diff <name>` and ask whether to keep or discard them (`msl keep <name> -m "<what changed>" --why "<why>"`, or `msl discard <name>`; `msl restore <name>` brings discarded edits back).
-- **What was said about a skill:** `msl feedback list <name>` (open entries) and `msl problem list <name>` (complaints grouped; `regressed` means one came back after its fix). Report them as what people found, not as a table of ids.
+- **Where one skill's feedback stands** ("what's fixed and what's left in pr-review?"): `msl status <name>` lists every entry: open (and whether a fix was there and is gone), fixed and by which change, declined. Answer in that order, by what each entry says, not by id.
+- **What was said about a skill:** `msl feedback list <name>` (open entries in full) and `msl problem list <name>` (complaints grouped; `regressed` means one came back after its fix). Report them as what people found, not as a table of ids.
 - **A report someone sent** (a pasted issue, a forwarded message) about a skill the user publishes: `references/share.md`, Receiving.
 
 ## Undo: "undo that", "go back", "it was better before"
